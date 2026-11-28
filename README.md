@@ -1,8 +1,8 @@
 # CKB Script Registry
 
 Testnet-first infrastructure for publishing, discovering, and independently
-verifying CKB script interfaces. The current scaffold exposes `GET /health`
-and initializes a local filesystem object store.
+verifying CKB script interfaces. The current M1 foundation exposes liveness and
+readiness endpoints and initializes PostgreSQL, Redis, and local object storage.
 
 ## Local development
 
@@ -10,6 +10,7 @@ Requirements: Rust stable and Docker Engine/Desktop with Docker Compose v2.
 Run these commands from the repository root:
 
 ```sh
+cp .env.example .env
 docker compose up -d --wait
 cargo run --manifest-path server/Cargo.toml --locked
 ```
@@ -20,24 +21,22 @@ In another terminal:
 curl --fail http://localhost:3000/health
 ```
 
-Compose starts **only PostgreSQL 17 Alpine**, published at `127.0.0.1:5432`,
-with a readiness check and persistent Docker volume. The API runs directly with
-Cargo, so ordinary development does not build a Rust container image.
-Redis, MinIO, AWS CLI, and a Go toolchain are not required.
+Compose starts PostgreSQL 17 Alpine and Redis 7 Alpine, published at
+`127.0.0.1:5432` and `127.0.0.1:6379`. PostgreSQL uses a persistent Docker
+volume; Redis is used for rate limiting and does not persist data. The API runs
+directly with Cargo, so ordinary development does not build a Rust container image.
 
-Environment configuration is optional at this stage. To customize it later,
-copy `.env.example` to `.env`. The API loads it via dotenvy; Compose also reads it.
-Local-only database defaults are `registry` / `registry-local-password`, with
-database `script_registry`. Use different credentials for deployed environments.
-Database integration and migrations are not implemented yet, and `/health`
-reports process health rather than database readiness.
+The API requires the settings in `.env.example`; copy it to `.env` before
+starting. Local credentials are development-only defaults. Use distinct secrets
+and HTTPS endpoints in deployed environments. `GET /health` reports process
+liveness; `GET /health/ready` checks PostgreSQL, Redis, and object storage.
 
 ## Local object storage
 
-The Rust `object_store` crate uses `LocalFileSystem` directly. The server creates
-`.local/object-storage/` at startup and makes the store available as router state.
-No object-storage service, bucket, network endpoint, or storage credentials are
-needed. Cloud-provider features are disabled for now.
+The Rust `object_store` crate uses `LocalFileSystem` directly by default. The
+server creates `.local/object-storage/` at startup and makes the store available
+as router state. No object-storage service, bucket, network endpoint, or storage
+credentials are needed for local development.
 
 `OBJECT_STORE_DIR` overrides the folder. Relative paths resolve from the process
 working directory: running Cargo from the repository root, as above, keeps data
@@ -45,16 +44,16 @@ in the root `.local/` directory. `.env` and `.local/` are ignored by Git.
 Avoid launching from `server/` with the default path, which would create a second
 storage directory there.
 
-Objects persist across API restarts. This scaffold does not yet expose artifact
+Objects persist across API restarts. This foundation does not yet expose artifact
 upload/download endpoints or enforce content-addressed release publication.
-Do not edit stored objects behind the application's back. A cloud storage backend
-can be introduced through the same `ObjectStore` abstraction when needed.
+Do not edit stored objects behind the application's back. The supported
+S3-compatible backend requires an HTTPS endpoint.
 
 ## Docker persistence and lifecycle
 
 ```sh
 docker compose ps
-docker compose logs -f postgres
+docker compose logs -f postgres redis
 docker compose down
 ```
 
@@ -78,15 +77,17 @@ docker build -t script-registry-server ./server
 mkdir -p .local/object-storage
 docker run --rm --init --name registry-api \
   --user "$(id -u):$(id -g)" \
+  --env-file .env \
   -p 127.0.0.1:3000:3000 \
   --mount "type=bind,src=$(pwd)/.local/object-storage,dst=/app/.local/object-storage" \
   script-registry-server
 ```
 
 The host UID/GID lets the container write to the mounted folder. This command is
-for POSIX shells. Without a mount, container-local objects are ephemeral.
-The API binds to `0.0.0.0:3000` inside Docker, uses a health check, and handles
-SIGTERM for graceful shutdown. Host-run defaults bind to `127.0.0.1:3000`.
+for POSIX shells. Without a mount, container-local objects are ephemeral. The
+container also needs reachable PostgreSQL and Redis configured through its
+environment. The API binds to port `3000`, uses a health check, and handles
+SIGTERM for graceful shutdown.
 
 For a build behind a TLS-inspecting proxy, supply a trusted combined CA bundle
 as the optional BuildKit secret `proxy_ca`:

@@ -9,12 +9,29 @@ publish = false
 anyhow = "1"
 dotenvy = "0.15"
 hex = "0.4"
-object_store = { version = "0.11", default-features = false }
+object_store       = { version = "0.14", default-features = false, features = ["aws", "fs"] }
 thiserror = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "macros", "migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
+futures-util = "0.3"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+reqwest = { version = "0.12", features = ["json"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+utoipa             = { version = "5", features = ["axum_extras", "uuid"] }
+utoipa-axum        = "0.2"                                  # axum 0.8 OpenApi integration
+utoipa-swagger-ui  = { version = "9", features = ["axum"], optional = true }
+[dependencies.redis]
+version = "1.7"
+default-features = false
+features = [
+    "tokio-comp",
+    "connection-manager",
+    "script",
+    "tls-rustls",
+    "tokio-rustls-comp"
+]
