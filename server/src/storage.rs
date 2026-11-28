@@ -10,10 +10,10 @@ use crate::{
 pub async fn build_storage(config: &Config) -> HttpResult<Arc<dyn ObjectStore>> {
     match config.storage_provider.as_str() {
         "local" => {
-            std::fs::create_dir_all("./local_storage")
+            std::fs::create_dir_all(&config.object_store_dir)
                 .map_err(|e| AppError::Config(e.to_string()))?;
 
-            let storage = LocalFileSystem::new_with_prefix("./local_storage")
+            let storage = LocalFileSystem::new_with_prefix(&config.object_store_dir)
                 .map_err(|e| AppError::Config(e.to_string()))?;
 
             Ok(Arc::new(storage))
@@ -26,9 +26,6 @@ pub async fn build_storage(config: &Config) -> HttpResult<Arc<dyn ObjectStore>> 
                 builder = builder
                     .with_endpoint(endpoint)
                     .with_virtual_hosted_style_request(false);
-                if endpoint.starts_with("http://") {
-                    builder = builder.with_allow_http(true);
-                }
             }
 
             if let Some(access_key) = &config.storage_access_key_id {

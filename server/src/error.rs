@@ -67,7 +67,8 @@ impl AppError {
                 retry_after_secs: _,
             }
             | Self::TooManyRequests(_) => 429,
-            Self::ServiceUnavailable(_) | Self::UpstreamInvalidResponse(_) => 502,
+            Self::ServiceUnavailable(_) => 503,
+            Self::UpstreamInvalidResponse(_) => 502,
             Self::Unauthorized(_) => 401,
             Self::UnprocessableEntity(_) => 422,
         }

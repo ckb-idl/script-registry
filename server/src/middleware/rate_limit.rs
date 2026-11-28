@@ -17,21 +17,18 @@ use crate::{
 #[derive(Debug, Clone, Copy)]
 enum RateCategory {
     Other,
-    Rpc,
 }
 
 impl RateCategory {
     fn limit(self) -> u64 {
         match self {
             Self::Other => 100,
-            Self::Rpc => 20,
         }
     }
 
     fn key(self) -> &'static str {
         match self {
             Self::Other => "other",
-            Self::Rpc => "rpc",
         }
     }
 }
@@ -54,7 +51,7 @@ pub async fn rate_limit(
         &state.config.trusted_proxy_ips,
     );
 
-    let key = format!("script-registry{}:{}", category.clone().key(), principal);
+    let key = format!("script-registry{}:{}", category.key(), principal);
 
     let mut redis = state.redis.clone();
 

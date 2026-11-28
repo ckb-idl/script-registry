@@ -9,7 +9,7 @@ publish = false
 anyhow = "1"
 dotenvy = "0.15"
 hex = "0.4"
-object_store       = { version = "0.11", features = ["aws", "gcp", "azure", "http"] }
+object_store       = { version = "0.14", default-features = false, features = ["aws", "fs"] }
 thiserror = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 axum = "0.8"
@@ -25,7 +25,6 @@ axum-extra = { version = "0.10", features = ["cookie"] }
 utoipa             = { version = "5", features = ["axum_extras", "uuid"] }
 utoipa-axum        = "0.2"                                  # axum 0.8 OpenApi integration
 utoipa-swagger-ui  = { version = "9", features = ["axum"], optional = true }
-tower              = "0.5"                                  # Service/Layer traits
 [dependencies.redis]
 version = "1.7"
 default-features = false

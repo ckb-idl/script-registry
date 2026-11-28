@@ -16,7 +16,7 @@ RUN mkdir -p /app/.local/object-storage && chown -R 10001:10001 /app/.local
 COPY --from=builder /tmp/server /usr/local/bin/server
 COPY --chmod=755 docker-healthcheck.sh /usr/local/bin/healthcheck
 USER 10001:10001
-ENV SERVER_ADDR=0.0.0.0:3000
+ENV PORT=3000
 ENV OBJECT_STORE_DIR=/app/.local/object-storage
 EXPOSE 3000
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 CMD ["healthcheck"]

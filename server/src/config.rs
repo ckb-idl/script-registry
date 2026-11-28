@@ -48,6 +48,7 @@ pub struct Config {
     pub github_oauth_client_secret: String,
     pub github_oauth_callback_url: String,
     pub storage_provider: String,
+    pub object_store_dir: String,
     pub storage_bucket: String,
     pub storage_region: String,
     pub storage_endpoint: Option<String>,
@@ -85,6 +86,7 @@ impl fmt::Debug for Config {
             .field("github_oauth_client_secret", &"[REDACTED]")
             .field("github_oauth_callback_url", &self.github_oauth_callback_url)
             .field("storage_provider", &self.storage_provider)
+            .field("object_store_dir", &self.object_store_dir)
             .field("storage_bucket", &self.storage_bucket)
             .field("storage_region", &self.storage_region)
             .field("storage_endpoint", &self.storage_endpoint)
@@ -116,7 +118,7 @@ impl Config {
             .and_then(|value| NodeEnv::parse(&value))
             .unwrap_or(NodeEnv::Development);
 
-        let port = optional_parse("PORT", 3010)?;
+        let port = optional_parse("PORT", 3000)?;
         let db_host = required("DATABASE_HOST")?;
         let db_port = optional_parse("DATABASE_PORT", 5432)?;
         let db_user = required("DATABASE_USER")?;
@@ -158,6 +160,8 @@ impl Config {
             )));
         }
 
+        let object_store_dir =
+            optional("OBJECT_STORE_DIR").unwrap_or_else(|| ".local/object-storage".to_string());
         let storage_bucket = optional("STORAGE_BUCKET").unwrap_or_default();
         let storage_region = optional("STORAGE_REGION").unwrap_or_else(|| "us-east-1".to_string());
         if storage_provider != "local" && storage_bucket.is_empty() {
@@ -171,6 +175,18 @@ impl Config {
 
         let storage_public_base_url = required_url("STORAGE_PUBLIC_BASE_URL")?;
         let storage_endpoint = optional_url("STORAGE_ENDPOINT")?;
+        if let Some(endpoint) = &storage_endpoint
+            && reqwest::Url::parse(endpoint)
+                .map_err(|error| {
+                    AppError::Config(format!("STORAGE_ENDPOINT must be a valid URL: {error}"))
+                })?
+                .scheme()
+                != "https"
+        {
+            return Err(AppError::Config(
+                "STORAGE_ENDPOINT must use HTTPS".to_string(),
+            ));
+        }
 
         let jobs_redis_db = optional_parse("JOBS_REDIS_DB", 2_u8)?;
 
@@ -198,6 +214,7 @@ impl Config {
             github_oauth_client_secret,
             github_oauth_callback_url,
             storage_provider,
+            object_store_dir,
             storage_bucket,
             storage_region,
             storage_endpoint,
