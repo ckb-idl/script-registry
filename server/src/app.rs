@@ -1,5 +1,12 @@
 use axum::{Router, middleware as axum_middleware, routing::get};
 
+#[cfg(feature = "swagger-ui")]
+use crate::openapi::ApiDoc;
+#[cfg(feature = "swagger-ui")]
+use utoipa::OpenApi;
+#[cfg(feature = "swagger-ui")]
+use utoipa_swagger_ui::SwaggerUi;
+
 use crate::{
     error::HttpResult,
     handlers::health::{health, ready},
@@ -14,6 +21,9 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
         .route("/health", get(health))
         .route("/health/ready", get(ready));
     let app = tracing::apply::<AppState>(app);
+
+    #[cfg(feature = "swagger-ui")]
+    let app = app.merge(SwaggerUi::new("/api-docs").url("/openapi.json", ApiDoc::openapi()));
 
     Ok(app
         .layer(axum_middleware::from_fn_with_state(
