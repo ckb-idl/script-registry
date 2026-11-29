@@ -53,8 +53,8 @@ same transaction.
 | Entity | Identity | Mutable fields | Lifecycle rule |
 | --- | --- | --- | --- |
 | Publisher | UUID | display name, status | May be disabled, not deleted. |
-| Namespace | UUID and normalized name | title, description | Must retain one owner. |
-| Package | UUID and namespace/name | title, description, archive time | May be archived, not deleted. |
+| Namespace | UUID and normalized name | title, description | Canonical name is immutable; must retain one owner. |
+| Package | UUID and namespace/name | title, description, archive time | Public coordinate is immutable; may be archived, not deleted. |
 | Release | UUID and package/version | None | Immutable after publication. |
 | Artifact | SHA-256 of exact bytes | None | Content-addressed and immutable. |
 | Release artifact | UUID | None | Immutable attachment to a release. |

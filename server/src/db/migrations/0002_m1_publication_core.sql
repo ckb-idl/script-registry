@@ -184,6 +184,7 @@ CREATE TABLE verification_claims (
         (claim_type IN ('deployment_inclusion', 'deployment_identity', 'deployment_liveness')
             AND deployment_reference_id IS NOT NULL
             AND interface_artifact_id IS NULL)
+            AND issuer = 'registry'
         OR (claim_type = 'idl_binding'
             AND deployment_reference_id IS NOT NULL
             AND interface_artifact_id IS NOT NULL
@@ -259,6 +260,9 @@ BEGIN
         PERFORM require_exactly_one_namespace_owner(OLD.namespace_id);
     ELSE
         PERFORM require_exactly_one_namespace_owner(NEW.namespace_id);
+        IF TG_OP = 'UPDATE' AND NEW.namespace_id IS DISTINCT FROM OLD.namespace_id THEN
+            PERFORM require_exactly_one_namespace_owner(OLD.namespace_id);
+        END IF;
     END IF;
 
     RETURN NULL;
@@ -325,6 +329,42 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION reject_namespace_identity_update() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.normalized_name IS DISTINCT FROM OLD.normalized_name THEN
+        RAISE EXCEPTION 'namespace identity is immutable'
+            USING ERRCODE = '55000';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION reject_package_coordinate_update() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.namespace_id IS DISTINCT FROM OLD.namespace_id
+        OR NEW.normalized_name IS DISTINCT FROM OLD.normalized_name THEN
+        RAISE EXCEPTION 'package coordinate is immutable'
+            USING ERRCODE = '55000';
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION reject_lifecycle_delete() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION '% rows cannot be deleted; use the lifecycle state instead', TG_TABLE_NAME
+        USING ERRCODE = '55000';
+END;
+$$;
+
 CREATE TRIGGER publishers_set_updated_at
     BEFORE UPDATE ON publishers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -333,6 +373,10 @@ CREATE TRIGGER namespaces_set_updated_at
     BEFORE UPDATE ON namespaces
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+CREATE TRIGGER namespaces_identity_immutable
+    BEFORE UPDATE ON namespaces
+    FOR EACH ROW EXECUTE FUNCTION reject_namespace_identity_update();
+
 CREATE TRIGGER namespace_memberships_set_updated_at
     BEFORE UPDATE ON namespace_memberships
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -340,6 +384,18 @@ CREATE TRIGGER namespace_memberships_set_updated_at
 CREATE TRIGGER packages_set_updated_at
     BEFORE UPDATE ON packages
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TRIGGER packages_coordinate_immutable
+    BEFORE UPDATE ON packages
+    FOR EACH ROW EXECUTE FUNCTION reject_package_coordinate_update();
+
+CREATE TRIGGER publishers_no_delete
+    BEFORE DELETE ON publishers
+    FOR EACH ROW EXECUTE FUNCTION reject_lifecycle_delete();
+
+CREATE TRIGGER packages_no_delete
+    BEFORE DELETE ON packages
+    FOR EACH ROW EXECUTE FUNCTION reject_lifecycle_delete();
 
 CREATE FUNCTION reject_immutable_change() RETURNS trigger
 LANGUAGE plpgsql
