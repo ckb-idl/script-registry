@@ -22,7 +22,7 @@ curl --fail http://localhost:3000/health
 ```
 
 Compose starts PostgreSQL 17 Alpine and Redis 7 Alpine, published at
-`127.0.0.1:5432` and `127.0.0.1:6379`. PostgreSQL uses a persistent Docker
+`127.0.0.1:5432` and `127.0.0.1:6380` by default. PostgreSQL uses a persistent Docker
 volume; Redis is used for rate limiting and does not persist data. The API runs
 directly with Cargo, so ordinary development does not build a Rust container image.
 
@@ -105,6 +105,20 @@ cargo test --manifest-path server/Cargo.toml --locked
 cargo build --manifest-path server/Cargo.toml --locked
 docker compose config --quiet
 ```
+
+The M1 schema integration suite requires the dedicated
+`script_registry_test` database and resets its `public` schema on each run.
+It runs automatically in CI. To run it locally, create that disposable database
+inside Compose PostgreSQL, then point `TEST_DATABASE_URL` at it:
+
+```sh
+docker compose exec postgres createdb -U registry script_registry_test
+TEST_DATABASE_URL=postgres://registry:registry-local-password@localhost:5432/script_registry_test \
+  cargo test --manifest-path server/Cargo.toml --test m1_schema --locked
+```
+
+Do not set `TEST_DATABASE_URL` to `script_registry`; the test refuses every
+database name except `script_registry_test`.
 
 CI runs formatting, tests, build, and Compose configuration validation on pushes
 to `dev` and `master`, and pull requests targeting either branch.

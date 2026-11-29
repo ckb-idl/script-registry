@@ -127,7 +127,7 @@ impl Config {
         let db_ssl = optional_parse("DATABASE_SSL", false)?;
 
         let redis_host = required("REDIS_HOST")?;
-        let redis_port = optional_parse("REDIS_PORT", 6379)?;
+        let redis_port = optional_parse("REDIS_PORT", 6380)?;
         let redis_password = optional("REDIS_PASSWORD");
         let redis_tls = optional_parse("REDIS_TLS", false)?;
         let trust_proxy_headers = optional_parse("TRUST_PROXY_HEADERS", false)?;
