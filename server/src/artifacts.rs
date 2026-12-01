@@ -221,6 +221,8 @@ impl ArtifactService {
             validated.bytes.clone(),
         )
         .await?;
+        self.ensure_stored_bytes_at_digest(validated.sha256, &validated.bytes)
+            .await?;
 
         let record = match self.insert_if_absent(&validated, &storage_key).await? {
             Some(record) => record,
@@ -350,12 +352,21 @@ impl ArtifactService {
         record: &ArtifactRecord,
         expected: &[u8],
     ) -> Result<(), ArtifactError> {
-        let actual = get_exact(self.storage.as_ref(), &record.sha256).await?;
+        self.ensure_stored_bytes_at_digest(record.sha256, expected)
+            .await
+    }
+
+    async fn ensure_stored_bytes_at_digest(
+        &self,
+        sha256: [u8; 32],
+        expected: &[u8],
+    ) -> Result<(), ArtifactError> {
+        let actual = get_exact(self.storage.as_ref(), &sha256).await?;
         if actual == expected {
             Ok(())
         } else {
             Err(ArtifactError::StoredBytesConflict {
-                digest: hex_prefixed(&record.sha256),
+                digest: hex_prefixed(&sha256),
             })
         }
     }

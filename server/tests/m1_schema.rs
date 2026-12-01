@@ -1,13 +1,13 @@
 use std::{env, fs, sync::Arc};
 
-use object_store::local::LocalFileSystem;
+use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
 use script_registry_server::{
     artifacts::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
         EXECUTABLE_MEDIA_TYPE,
     },
-    storage::{ArtifactStorageError, get_exact},
+    storage::{ArtifactStorageError, artifact_path, get_exact},
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
@@ -475,6 +475,38 @@ async fn m1_schema_enforces_publication_boundaries() {
     let storage = Arc::new(LocalFileSystem::new_with_prefix(&storage_root).expect("local store"));
     let service = ArtifactService::new(storage.clone(), pool.clone(), ArtifactLimits::default());
     let bytes = b"content-addressed artifact".to_vec();
+
+    let conflicting_bytes = b"validated artifact bytes".to_vec();
+    let conflicting_sha256: [u8; 32] = Sha256::digest(&conflicting_bytes).into();
+    storage
+        .put(
+            &artifact_path(&conflicting_sha256),
+            b"different bytes".to_vec().into(),
+        )
+        .await
+        .expect("seed conflicting object");
+    assert!(matches!(
+        service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Other,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(conflicting_sha256),
+                bytes: conflicting_bytes,
+            })
+            .await,
+        Err(ArtifactError::StoredBytesConflict { .. })
+    ));
+    let conflicting_row_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE sha256 = $1")
+            .bind(conflicting_sha256.to_vec())
+            .fetch_one(&pool)
+            .await
+            .expect("count conflicting artifact rows");
+    assert_eq!(
+        conflicting_row_count, 0,
+        "conflicting stored bytes must not create artifact metadata"
+    );
+
     let release_artifact_count_before: i64 =
         sqlx::query_scalar("SELECT count(*) FROM release_artifacts")
             .fetch_one(&pool)
