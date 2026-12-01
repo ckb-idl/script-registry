@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use axum::{
     Json,
@@ -13,6 +13,8 @@ use sqlx::PgPool;
 
 use crate::state::AppState;
 use futures_util::StreamExt;
+
+const READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {
@@ -50,9 +52,9 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 )]
 pub async fn ready(State(state): State<AppState>) -> Response {
     let (db, redis, storage) = tokio::join!(
-        check_database(&state.db),
-        check_redis(&state.redis),
-        check_storage(&state.storage),
+        check_with_timeout("database", check_database(&state.db)),
+        check_with_timeout("redis", check_redis(&state.redis)),
+        check_with_timeout("storage", check_storage(&state.storage)),
     );
 
     let checks = HashMap::from([
@@ -80,6 +82,23 @@ pub async fn ready(State(state): State<AppState>) -> Response {
     };
 
     (status, Json(body)).into_response()
+}
+
+async fn check_with_timeout<F>(name: &'static str, check: F) -> String
+where
+    F: Future<Output = String>,
+{
+    match tokio::time::timeout(READINESS_CHECK_TIMEOUT, check).await {
+        Ok(status) => status,
+        Err(_) => {
+            tracing::warn!(
+                dependency = name,
+                timeout_secs = READINESS_CHECK_TIMEOUT.as_secs(),
+                "readiness check timed out"
+            );
+            "timeout".to_string()
+        }
+    }
 }
 
 async fn check_database(pool: &PgPool) -> String {
@@ -111,5 +130,21 @@ async fn check_storage(storage: &Arc<dyn ObjectStore>) -> String {
             tracing::warn!(%err, "Storage readiness check failed");
             "unreachable".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn readiness_timeout_is_reported() {
+        let result = super::check_with_timeout("test", async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            "ok".to_string()
+        })
+        .await;
+
+        assert_eq!(result, "timeout");
     }
 }

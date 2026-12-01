@@ -1,10 +1,14 @@
 //! Exact-byte artifact validation before content-addressed storage.
 
+use std::sync::Arc;
+
 use ckb_idl_cli::{idl::ValidatedIdl, manifest::BindingManifest};
+use object_store::ObjectStore;
 use sha2::{Digest, Sha256};
+use sqlx::PgPool;
 use thiserror::Error;
 
-use crate::storage::ArtifactStorageError;
+use crate::storage::{ArtifactStorageError, artifact_path, get_exact, put_if_absent};
 
 pub const IDL_MEDIA_TYPE: &str = "application/vnd.ckb-idl+json";
 pub const BINDING_MANIFEST_MEDIA_TYPE: &str = "application/vnd.ckb-idl-binding-manifest+json";
@@ -22,10 +26,56 @@ pub enum ArtifactKind {
     Other,
 }
 
+impl ArtifactKind {
+    fn as_db(self) -> &'static str {
+        match self {
+            Self::Idl => "idl",
+            Self::BindingManifest => "binding_manifest",
+            Self::Executable => "executable",
+            Self::SourceArchive => "source_archive",
+            Self::Documentation => "documentation",
+            Self::Other => "other",
+        }
+    }
+
+    fn from_db(value: &str) -> Result<Self, ArtifactError> {
+        match value {
+            "idl" => Ok(Self::Idl),
+            "binding_manifest" => Ok(Self::BindingManifest),
+            "executable" => Ok(Self::Executable),
+            "source_archive" => Ok(Self::SourceArchive),
+            "documentation" => Ok(Self::Documentation),
+            "other" => Ok(Self::Other),
+            _ => Err(ArtifactError::Database(format!(
+                "unknown artifact kind stored in database: {value}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Canonicalization {
     None,
     Rfc8785,
+}
+
+impl Canonicalization {
+    fn as_db(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rfc8785 => "rfc8785",
+        }
+    }
+
+    fn from_db(value: &str) -> Result<Self, ArtifactError> {
+        match value {
+            "none" => Ok(Self::None),
+            "rfc8785" => Ok(Self::Rfc8785),
+            _ => Err(ArtifactError::Database(format!(
+                "unknown artifact canonicalization stored in database: {value}"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +134,22 @@ pub struct ValidatedArtifact {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRecord {
+    pub sha256: [u8; 32],
+    pub byte_length: u64,
+    pub media_type: String,
+    pub storage_key: String,
+    pub kind: ArtifactKind,
+    pub canonicalization: Canonicalization,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievedArtifact {
+    pub record: ArtifactRecord,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Error)]
 pub enum ArtifactError {
     #[error("artifact is {actual} bytes, exceeding the {limit}-byte {scope} limit")]
@@ -100,8 +166,230 @@ pub enum ArtifactError {
     InvalidIdl(String),
     #[error("invalid canonical binding manifest: {0}")]
     InvalidBindingManifest(String),
+    #[error("artifact metadata conflicts with the existing digest record {digest}")]
+    MetadataConflict { digest: String },
+    #[error("stored bytes conflict with the validated artifact digest {digest}")]
+    StoredBytesConflict { digest: String },
+    #[error("artifact {digest} does not have a database record")]
+    NotFound { digest: String },
+    #[error("artifact storage is corrupt for {digest}: {reason}")]
+    StorageCorruption {
+        digest: String,
+        reason: &'static str,
+    },
+    #[error("artifact database operation failed: {0}")]
+    Database(String),
     #[error(transparent)]
     Storage(#[from] ArtifactStorageError),
+}
+
+pub struct ArtifactService {
+    storage: Arc<dyn ObjectStore>,
+    database: PgPool,
+    limits: ArtifactLimits,
+}
+
+impl ArtifactService {
+    pub fn new(storage: Arc<dyn ObjectStore>, database: PgPool, limits: ArtifactLimits) -> Self {
+        Self {
+            storage,
+            database,
+            limits,
+        }
+    }
+
+    /// Validates, stores, and records one immutable artifact.
+    ///
+    /// The object is created before its database row. This ordering prevents a
+    /// database reference from pointing to bytes that failed to persist. A
+    /// database failure can leave an unreferenced content-addressed object for
+    /// later reconciliation, but never a dangling reference.
+    pub async fn persist(&self, input: ArtifactInput) -> Result<ArtifactRecord, ArtifactError> {
+        let validated = validate(input, self.limits)?;
+        let storage_key = artifact_path(&validated.sha256).to_string();
+
+        if let Some(existing) = self.find_by_digest(validated.sha256).await? {
+            self.ensure_metadata_matches(&existing, &validated, &storage_key)?;
+            self.ensure_stored_bytes(&existing, &validated.bytes)
+                .await?;
+            return Ok(existing);
+        }
+
+        let _ = put_if_absent(
+            self.storage.as_ref(),
+            &validated.sha256,
+            validated.bytes.clone(),
+        )
+        .await?;
+
+        let record = match self.insert_if_absent(&validated, &storage_key).await? {
+            Some(record) => record,
+            None => self
+                .find_by_digest(validated.sha256)
+                .await?
+                .ok_or_else(|| {
+                    ArtifactError::Database(
+                        "artifact disappeared after insert conflict".to_string(),
+                    )
+                })?,
+        };
+
+        self.ensure_metadata_matches(&record, &validated, &storage_key)?;
+        self.ensure_stored_bytes(&record, &validated.bytes).await?;
+        Ok(record)
+    }
+
+    /// Retrieves exact stored bytes only when database metadata and content
+    /// address agree. This is an internal service API; public artifact download
+    /// routes are added with the public-read API work.
+    pub async fn retrieve(&self, sha256: [u8; 32]) -> Result<RetrievedArtifact, ArtifactError> {
+        let digest = hex_prefixed(&sha256);
+        let record = self
+            .find_by_digest(sha256)
+            .await?
+            .ok_or_else(|| ArtifactError::NotFound {
+                digest: digest.clone(),
+            })?;
+        let expected_key = artifact_path(&sha256).to_string();
+        if record.storage_key != expected_key {
+            return Err(ArtifactError::StorageCorruption {
+                digest,
+                reason: "database storage key does not match artifact digest",
+            });
+        }
+
+        let bytes = match get_exact(self.storage.as_ref(), &sha256).await {
+            Ok(bytes) => bytes,
+            Err(ArtifactStorageError::NotFound { .. }) => {
+                return Err(ArtifactError::StorageCorruption {
+                    digest,
+                    reason: "database record exists but object is missing",
+                });
+            }
+            Err(error) => return Err(ArtifactError::Storage(error)),
+        };
+
+        if u64::try_from(bytes.len()).expect("usize always fits in u64") != record.byte_length {
+            return Err(ArtifactError::StorageCorruption {
+                digest,
+                reason: "stored byte length does not match database metadata",
+            });
+        }
+        let actual_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+        if actual_sha256 != sha256 {
+            return Err(ArtifactError::StorageCorruption {
+                digest,
+                reason: "stored bytes do not match the content-addressed digest",
+            });
+        }
+
+        Ok(RetrievedArtifact { record, bytes })
+    }
+
+    async fn find_by_digest(
+        &self,
+        sha256: [u8; 32],
+    ) -> Result<Option<ArtifactRecord>, ArtifactError> {
+        let row = sqlx::query_as::<_, ArtifactRow>(
+            "SELECT sha256, byte_length, media_type, storage_key, kind::text AS kind, canonicalization::text AS canonicalization FROM artifacts WHERE sha256 = $1",
+        )
+        .bind(sha256.to_vec())
+        .fetch_optional(&self.database)
+        .await
+        .map_err(|error| ArtifactError::Database(error.to_string()))?;
+
+        row.map(ArtifactRecord::try_from).transpose()
+    }
+
+    async fn insert_if_absent(
+        &self,
+        artifact: &ValidatedArtifact,
+        storage_key: &str,
+    ) -> Result<Option<ArtifactRecord>, ArtifactError> {
+        let byte_length = i64::try_from(artifact.byte_length)
+            .expect("configured artifact limits always fit in PostgreSQL BIGINT");
+        let row = sqlx::query_as::<_, ArtifactRow>(
+            "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, $2, $3, $4, $5::artifact_kind, $6::artifact_canonicalization) ON CONFLICT (sha256) DO NOTHING RETURNING sha256, byte_length, media_type, storage_key, kind::text AS kind, canonicalization::text AS canonicalization",
+        )
+        .bind(artifact.sha256.to_vec())
+        .bind(byte_length)
+        .bind(&artifact.media_type)
+        .bind(storage_key)
+        .bind(artifact.kind.as_db())
+        .bind(artifact.canonicalization.as_db())
+        .fetch_optional(&self.database)
+        .await
+        .map_err(|error| ArtifactError::Database(error.to_string()))?;
+
+        row.map(ArtifactRecord::try_from).transpose()
+    }
+
+    fn ensure_metadata_matches(
+        &self,
+        record: &ArtifactRecord,
+        artifact: &ValidatedArtifact,
+        storage_key: &str,
+    ) -> Result<(), ArtifactError> {
+        if record.sha256 == artifact.sha256
+            && record.byte_length == artifact.byte_length
+            && record.media_type == artifact.media_type
+            && record.storage_key == storage_key
+            && record.kind == artifact.kind
+            && record.canonicalization == artifact.canonicalization
+        {
+            Ok(())
+        } else {
+            Err(ArtifactError::MetadataConflict {
+                digest: hex_prefixed(&artifact.sha256),
+            })
+        }
+    }
+
+    async fn ensure_stored_bytes(
+        &self,
+        record: &ArtifactRecord,
+        expected: &[u8],
+    ) -> Result<(), ArtifactError> {
+        let actual = get_exact(self.storage.as_ref(), &record.sha256).await?;
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(ArtifactError::StoredBytesConflict {
+                digest: hex_prefixed(&record.sha256),
+            })
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ArtifactRow {
+    sha256: Vec<u8>,
+    byte_length: i64,
+    media_type: String,
+    storage_key: String,
+    kind: String,
+    canonicalization: String,
+}
+
+impl TryFrom<ArtifactRow> for ArtifactRecord {
+    type Error = ArtifactError;
+
+    fn try_from(row: ArtifactRow) -> Result<Self, Self::Error> {
+        let sha256: [u8; 32] = row.sha256.try_into().map_err(|_: Vec<u8>| {
+            ArtifactError::Database("artifact digest is not 32 bytes".to_string())
+        })?;
+        let byte_length = u64::try_from(row.byte_length)
+            .map_err(|_| ArtifactError::Database("artifact byte length is negative".to_string()))?;
+
+        Ok(Self {
+            sha256,
+            byte_length,
+            media_type: row.media_type,
+            storage_key: row.storage_key,
+            kind: ArtifactKind::from_db(&row.kind)?,
+            canonicalization: Canonicalization::from_db(&row.canonicalization)?,
+        })
+    }
 }
 
 /// Validates artifact policy and exact bytes without changing them.
@@ -178,6 +466,10 @@ fn validate_media_type(kind: ArtifactKind, media_type: &str) -> Result<(), Artif
             actual: media_type.to_owned(),
         })
     }
+}
+
+fn hex_prefixed(sha256: &[u8; 32]) -> String {
+    format!("0x{}", hex::encode(sha256))
 }
 
 #[cfg(test)]

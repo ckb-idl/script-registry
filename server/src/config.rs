@@ -113,10 +113,19 @@ impl Config {
     pub fn from_env() -> HttpResult<Self> {
         dotenvy::dotenv().ok();
 
-        let node_env = env::var("NODE_ENV")
-            .ok()
-            .and_then(|value| NodeEnv::parse(&value))
-            .unwrap_or(NodeEnv::Development);
+        let node_env = match env::var("NODE_ENV") {
+            Ok(value) => NodeEnv::parse(&value).ok_or_else(|| {
+                AppError::Config(format!(
+                    "NODE_ENV must be one of: production, development, staging; got '{value}'"
+                ))
+            })?,
+            Err(env::VarError::NotPresent) => NodeEnv::Development,
+            Err(error) => {
+                return Err(AppError::Config(format!(
+                    "NODE_ENV could not be read: {error}"
+                )));
+            }
+        };
 
         let port = optional_parse("PORT", 3000)?;
         let db_host = required("DATABASE_HOST")?;
@@ -149,6 +158,14 @@ impl Config {
         let github_oauth_client_id = required("GITHUB_OAUTH_CLIENT_ID")?;
         let github_oauth_client_secret = required("GITHUB_OAUTH_CLIENT_SECRET")?;
         let github_oauth_callback_url = required("GITHUB_OAUTH_CALLBACK_URL")?;
+
+        for (name, value) in [
+            ("JWT_ACCESS_SECRET", &jwt_access_secret),
+            ("GITHUB_OAUTH_CLIENT_ID", &github_oauth_client_id),
+            ("GITHUB_OAUTH_CLIENT_SECRET", &github_oauth_client_secret),
+        ] {
+            reject_local_development_value(node_env, name, value)?;
+        }
 
         let storage_provider = env::var("STORAGE_PROVIDER")
             .unwrap_or_else(|_| "local".to_string())
@@ -285,6 +302,20 @@ fn optional(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.trim().is_empty())
 }
 
+fn reject_local_development_value(
+    node_env: NodeEnv,
+    name: &str,
+    value: &str,
+) -> Result<(), AppError> {
+    if node_env.is_production() && value.starts_with("local-development") {
+        return Err(AppError::Config(format!(
+            "{name} must not use a local-development value when NODE_ENV=production"
+        )));
+    }
+
+    Ok(())
+}
+
 fn parse_trusted_proxy_ips() -> Result<Vec<IpAddr>, AppError> {
     let Some(value) = optional("TRUSTED_PROXY_IPS") else {
         return Ok(Vec::new());
@@ -336,4 +367,37 @@ fn optional_url(name: &str) -> Result<Option<String>, AppError> {
     reqwest::Url::parse(&value)
         .map(|_| Some(value.clone()))
         .map_err(|error| AppError::Config(format!("{name} must be a valid URL: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_env_parse_rejects_unknown_values() {
+        assert_eq!(NodeEnv::parse("production"), Some(NodeEnv::Production));
+        assert_eq!(NodeEnv::parse("development"), Some(NodeEnv::Development));
+        assert_eq!(NodeEnv::parse("staging"), Some(NodeEnv::Staging));
+        assert_eq!(NodeEnv::parse("production-ish"), None);
+    }
+
+    #[test]
+    fn production_rejects_local_development_secrets() {
+        assert!(
+            reject_local_development_value(
+                NodeEnv::Production,
+                "JWT_ACCESS_SECRET",
+                "local-development-secret"
+            )
+            .is_err()
+        );
+        assert!(
+            reject_local_development_value(
+                NodeEnv::Development,
+                "JWT_ACCESS_SECRET",
+                "local-development-secret"
+            )
+            .is_ok()
+        );
+    }
 }
