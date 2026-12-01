@@ -14,6 +14,7 @@ use script_registry_server::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
         EXECUTABLE_MEDIA_TYPE,
     },
+    auth::oauth::{PendingAuthorization, store_pending_authorization, take_pending_authorization},
     auth::{GitHubIdentity, PublisherStatus, publishers::upsert_github_publisher},
     storage::{ArtifactStorageError, artifact_path, get_exact},
 };
@@ -278,6 +279,47 @@ async fn m1_schema_enforces_publication_boundaries() {
             .get_connection_manager()
             .await
             .expect("connect test Redis");
+        let mut oauth_redis = redis.clone();
+        let pending_authorization = PendingAuthorization::new(
+            "/api-docs/".to_string(),
+            "initiating-browser-nonce".to_string(),
+        );
+        store_pending_authorization(&mut oauth_redis, &pending_authorization)
+            .await
+            .expect("store pending OAuth authorization");
+        assert!(
+            take_pending_authorization(
+                &mut oauth_redis,
+                &pending_authorization.state,
+                "different-browser-nonce",
+            )
+            .await
+            .expect("check mismatched browser nonce")
+            .is_none(),
+            "a callback from another browser must not consume OAuth state"
+        );
+        assert!(
+            take_pending_authorization(
+                &mut oauth_redis,
+                &pending_authorization.state,
+                &pending_authorization.browser_nonce,
+            )
+            .await
+            .expect("consume matching browser nonce")
+            .is_some(),
+            "the initiating browser may consume OAuth state"
+        );
+        assert!(
+            take_pending_authorization(
+                &mut oauth_redis,
+                &pending_authorization.state,
+                &pending_authorization.browser_nonce,
+            )
+            .await
+            .expect("check replayed OAuth state")
+            .is_none(),
+            "OAuth state is one-time use"
+        );
         let auth_storage_root =
             std::env::temp_dir().join(format!("registry-auth-{}", Uuid::new_v4()));
         fs::create_dir_all(&auth_storage_root).expect("create auth storage root");

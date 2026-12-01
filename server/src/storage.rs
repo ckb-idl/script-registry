@@ -123,18 +123,21 @@ pub async fn get_exact(
 ) -> Result<Vec<u8>, ArtifactStorageError> {
     let path = artifact_path(sha256);
     let digest = hex_prefixed(sha256);
-    let range_end = expected_size
-        .checked_add(1)
-        .ok_or_else(|| ArtifactStorageError::Backend {
-            operation: "validate range",
-            digest: digest.clone(),
-            message: "expected object size exceeds the supported range".to_string(),
-        })?;
+    let options = if expected_size == 0 {
+        GetOptions::new().with_head(true)
+    } else {
+        let range_end =
+            expected_size
+                .checked_add(1)
+                .ok_or_else(|| ArtifactStorageError::Backend {
+                    operation: "validate range",
+                    digest: digest.clone(),
+                    message: "expected object size exceeds the supported range".to_string(),
+                })?;
+        GetOptions::new().with_range(Some(0..range_end))
+    };
 
-    let result = match store
-        .get_opts(&path, GetOptions::new().with_range(Some(0..range_end)))
-        .await
-    {
+    let result = match store.get_opts(&path, options).await {
         Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => {
             return Err(ArtifactStorageError::NotFound { digest });
@@ -155,6 +158,10 @@ pub async fn get_exact(
             expected: expected_size,
             actual: actual_size,
         });
+    }
+
+    if expected_size == 0 {
+        return Ok(Vec::new());
     }
 
     let returned_size = result
@@ -250,6 +257,24 @@ mod tests {
             get_exact(store.as_ref(), &digest, 0).await,
             Err(ArtifactStorageError::NotFound { .. })
         ));
+
+        fs::remove_dir_all(root).expect("remove test storage root");
+    }
+
+    #[tokio::test]
+    async fn present_empty_object_passes_metadata_validation() {
+        let (store, root) = local_store();
+        let digest = [0x00; 32];
+        put_if_absent(store.as_ref(), &digest, Vec::new())
+            .await
+            .expect("write empty object");
+
+        assert_eq!(
+            get_exact(store.as_ref(), &digest, 0)
+                .await
+                .expect("validate empty object"),
+            Vec::<u8>::new()
+        );
 
         fs::remove_dir_all(root).expect("remove test storage root");
     }

@@ -3,6 +3,7 @@
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const GITHUB_USER_URL: &str = "https://api.github.com/user";
 const GITHUB_USER_AGENT: &str = "ckb-idl-script-registry";
+const GITHUB_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Exchanges a GitHub authorization code and resolves the authenticated GitHub
 /// account. The OAuth access token is kept only in this method and never
@@ -29,7 +31,10 @@ pub struct GitHubOAuthClient {
 impl GitHubOAuthClient {
     pub fn from_config(config: &Config) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(GITHUB_HTTP_TIMEOUT)
+                .build()
+                .expect("default GitHub HTTP client configuration is valid"),
             client_id: config.github_oauth_client_id.clone(),
             client_secret: config.github_oauth_client_secret.clone(),
             callback_url: config.github_oauth_callback_url.clone(),

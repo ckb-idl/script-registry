@@ -43,8 +43,8 @@ storage, request payloads, or source control.
    `json`, then click **Execute**.
 3. Copy `authorization_url` from the response and open it in the same browser.
 4. Complete GitHub authorization. The callback creates or refreshes the
-   publisher identity, sets an HttpOnly `registry_session` cookie, and returns
-   to Swagger.
+   publisher identity, checks the short-lived browser nonce set at login start,
+   sets an HttpOnly `registry_session` cookie, and returns to Swagger.
 5. In Swagger, execute `GET /auth/me`. A `200` response containing your
    publisher UUID, display name, and GitHub profile fields confirms the session
    is active. The browser sends the HttpOnly cookie automatically; do not use

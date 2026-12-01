@@ -1,16 +1,22 @@
 //! GitHub OAuth authorization-request state and PKCE support.
 
+use axum_extra::extract::cookie::{Cookie, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use redis::{AsyncCommands, aio::ConnectionManager};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::Duration;
 use uuid::Uuid;
 
-use crate::error::{AppError, HttpResult};
+use crate::{
+    config::NodeEnv,
+    error::{AppError, HttpResult},
+};
 
 const GITHUB_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const STATE_TTL_SECONDS: u64 = 600;
 const DEFAULT_RETURN_PATH: &str = "/api-docs/";
+pub const OAUTH_NONCE_COOKIE_NAME: &str = "registry_oauth_nonce";
 
 /// State retained server-side until GitHub returns to the callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,20 +24,23 @@ pub struct PendingAuthorization {
     pub state: String,
     pub code_verifier: String,
     pub return_path: String,
+    pub browser_nonce: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredAuthorization {
     code_verifier: String,
     return_path: String,
+    browser_nonce: String,
 }
 
 impl PendingAuthorization {
-    pub fn new(return_path: String) -> Self {
+    pub fn new(return_path: String, browser_nonce: String) -> Self {
         Self {
             state: random_url_safe_token(),
             code_verifier: random_url_safe_token(),
             return_path,
+            browser_nonce,
         }
     }
 
@@ -79,6 +88,7 @@ pub async fn store_pending_authorization(
     let value = serde_json::to_string(&StoredAuthorization {
         code_verifier: authorization.code_verifier.clone(),
         return_path: authorization.return_path.clone(),
+        browser_nonce: authorization.browser_nonce.clone(),
     })
     .map_err(|error| AppError::InternalServerError(format!("serialize OAuth state: {error}")))?;
 
@@ -92,9 +102,26 @@ pub async fn store_pending_authorization(
 pub async fn take_pending_authorization(
     redis: &mut ConnectionManager,
     state: &str,
+    browser_nonce: &str,
 ) -> HttpResult<Option<PendingAuthorization>> {
-    let value: Option<String> = redis
-        .get_del(state_key(state))
+    let script = redis::Script::new(
+        r#"
+        local value = redis.call('GET', KEYS[1])
+        if not value then
+            return nil
+        end
+        local ok, authorization = pcall(cjson.decode, value)
+        if not ok or authorization.browser_nonce ~= ARGV[1] then
+            return nil
+        end
+        redis.call('DEL', KEYS[1])
+        return value
+        "#,
+    );
+    let value: Option<String> = script
+        .key(state_key(state))
+        .arg(browser_nonce)
+        .invoke_async(redis)
         .await
         .map_err(AppError::from)?;
 
@@ -105,12 +132,37 @@ pub async fn take_pending_authorization(
                     state: state.to_string(),
                     code_verifier: stored.code_verifier,
                     return_path: stored.return_path,
+                    browser_nonce: stored.browser_nonce,
                 })
                 .map_err(|error| {
                     AppError::InternalServerError(format!("decode OAuth state: {error}"))
                 })
         })
         .transpose()
+}
+
+pub fn new_browser_nonce() -> String {
+    random_url_safe_token()
+}
+
+pub fn browser_nonce_cookie(nonce: String, node_env: NodeEnv) -> Cookie<'static> {
+    Cookie::build((OAUTH_NONCE_COOKIE_NAME, nonce))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(node_env.is_production())
+        .path("/auth/github")
+        .max_age(Duration::seconds(STATE_TTL_SECONDS as i64))
+        .build()
+}
+
+pub fn expired_browser_nonce_cookie(node_env: NodeEnv) -> Cookie<'static> {
+    Cookie::build((OAUTH_NONCE_COOKIE_NAME, ""))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(node_env.is_production())
+        .path("/auth/github")
+        .max_age(Duration::ZERO)
+        .build()
 }
 
 fn state_key(state: &str) -> String {
@@ -126,11 +178,16 @@ mod tests {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
 
-    use super::{PendingAuthorization, github_authorization_url, validate_return_path};
+    use super::{
+        OAUTH_NONCE_COOKIE_NAME, PendingAuthorization, browser_nonce_cookie,
+        github_authorization_url, validate_return_path,
+    };
+    use crate::config::NodeEnv;
 
     #[test]
     fn authorization_uses_pkce_s256_and_preserves_state() {
-        let authorization = PendingAuthorization::new("/api-docs/".to_string());
+        let authorization =
+            PendingAuthorization::new("/api-docs/".to_string(), "browser-nonce".to_string());
         let url = github_authorization_url(
             "client-id",
             "http://localhost:3000/auth/github/callback",
@@ -167,5 +224,15 @@ mod tests {
         );
         assert!(validate_return_path(Some("https://attacker.example")).is_err());
         assert!(validate_return_path(Some("//attacker.example")).is_err());
+    }
+
+    #[test]
+    fn browser_nonce_cookie_is_scoped_to_the_oauth_callback_path() {
+        let cookie = browser_nonce_cookie("nonce".to_string(), NodeEnv::Production);
+
+        assert_eq!(cookie.name(), OAUTH_NONCE_COOKIE_NAME);
+        assert_eq!(cookie.path(), Some("/auth/github"));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert!(cookie.secure().expect("production secure flag"));
     }
 }
