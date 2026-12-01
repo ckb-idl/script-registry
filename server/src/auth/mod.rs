@@ -8,6 +8,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub mod oauth;
+pub mod publishers;
+pub mod session;
 
 /// The only external identity provider supported by M1 authentication.
 pub const GITHUB_PROVIDER: &str = "github";
@@ -54,7 +56,34 @@ impl GitHubIdentity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPublisher {
     pub publisher_id: Uuid,
+}
+
+/// Registry account state loaded or created from an external identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublisherAccount {
+    pub publisher_id: Uuid,
+    pub status: PublisherStatus,
     pub github: GitHubIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublisherStatus {
+    Active,
+    Disabled,
+}
+
+impl PublisherStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    fn from_db(value: &str) -> Result<Self, AuthIdentityError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "disabled" => Ok(Self::Disabled),
+            _ => Err(AuthIdentityError::UnknownPublisherStatus),
+        }
+    }
 }
 
 /// Namespace permissions that future publication handlers must require.
@@ -70,6 +99,8 @@ pub enum AuthIdentityError {
     InvalidProfileField { field: &'static str },
     #[error("GitHub avatar URL cannot be empty when present")]
     EmptyAvatarUrl,
+    #[error("publisher status is not recognized")]
+    UnknownPublisherStatus,
 }
 
 fn validate_profile_field(field: &'static str, value: &str) -> Result<(), AuthIdentityError> {
@@ -102,5 +133,12 @@ mod tests {
         assert!(GitHubIdentity::new("", "octocat", None).is_err());
         assert!(GitHubIdentity::new("123", "", None).is_err());
         assert!(GitHubIdentity::new("123", "octocat", Some("  ".to_string())).is_err());
+    }
+
+    #[test]
+    fn publisher_status_recognizes_only_schema_values() {
+        assert!(PublisherStatus::Active.is_active());
+        assert!(!PublisherStatus::Disabled.is_active());
+        assert!(PublisherStatus::from_db("unknown").is_err());
     }
 }

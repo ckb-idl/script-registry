@@ -7,6 +7,7 @@ use script_registry_server::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
         EXECUTABLE_MEDIA_TYPE,
     },
+    auth::{GitHubIdentity, PublisherStatus, publishers::upsert_github_publisher},
     storage::{ArtifactStorageError, artifact_path, get_exact},
 };
 use sha2::{Digest, Sha256};
@@ -154,6 +155,41 @@ async fn m1_schema_enforces_publication_boundaries() {
     .await
     .expect("count IDL artifacts");
     assert_eq!(idl_artifact_count, 0, "releases without IDL are valid");
+
+    let github_account = upsert_github_publisher(
+        &pool,
+        GitHubIdentity::new(
+            "123456",
+            "octocat",
+            Some("https://avatars.githubusercontent.com/u/123456".to_string()),
+        )
+        .expect("valid GitHub identity"),
+    )
+    .await
+    .expect("create publisher from GitHub identity");
+    assert_eq!(github_account.status, PublisherStatus::Active);
+    let refreshed_github_account = upsert_github_publisher(
+        &pool,
+        GitHubIdentity::new(
+            "123456",
+            "octocat-renamed",
+            Some("https://avatars.githubusercontent.com/u/123456?v=2".to_string()),
+        )
+        .expect("valid refreshed GitHub identity"),
+    )
+    .await
+    .expect("refresh publisher from the same GitHub identity");
+    assert_eq!(
+        refreshed_github_account.publisher_id,
+        github_account.publisher_id
+    );
+    let refreshed_login: String = sqlx::query_scalar(
+        "SELECT provider_login FROM publisher_identities WHERE provider = 'github' AND provider_subject = '123456'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read refreshed GitHub login");
+    assert_eq!(refreshed_login, "octocat-renamed");
 
     sqlx::query("UPDATE networks SET display_name = 'CKB Testnet renamed' WHERE id = $1")
         .bind(network_id)
