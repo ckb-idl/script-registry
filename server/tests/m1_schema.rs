@@ -493,7 +493,7 @@ async fn m1_schema_enforces_publication_boundaries() {
     storage
         .put(
             &artifact_path(&conflicting_sha256),
-            b"different bytes".to_vec().into(),
+            b"xxxxxxxxxxxxxxxxxxxxxxxx".to_vec().into(),
         )
         .await
         .expect("seed conflicting object");
