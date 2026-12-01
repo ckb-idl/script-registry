@@ -1,4 +1,7 @@
-use axum::{Router, middleware as axum_middleware, routing::get};
+use axum::{
+    Router, middleware as axum_middleware,
+    routing::{get, post},
+};
 
 #[cfg(feature = "swagger-ui")]
 use crate::openapi::ApiDoc;
@@ -9,6 +12,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     error::HttpResult,
+    handlers::auth::{complete_github_login, current_publisher, logout, start_github_login},
     handlers::health::{health, ready},
     middleware::{rate_limit, request_id, tracing},
     state::AppState,
@@ -18,6 +22,10 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
     let cors = crate::middleware::cors::layer(&state.config)?;
 
     let app = Router::new()
+        .route("/auth/github", get(start_github_login))
+        .route("/auth/github/callback", get(complete_github_login))
+        .route("/auth/me", get(current_publisher))
+        .route("/auth/logout", post(logout))
         .route("/health", get(health))
         .route("/health/ready", get(ready));
 
