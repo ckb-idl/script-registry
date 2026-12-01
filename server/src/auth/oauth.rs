@@ -16,7 +16,7 @@ use crate::{
 const GITHUB_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const STATE_TTL_SECONDS: u64 = 600;
 const DEFAULT_RETURN_PATH: &str = "/api-docs/";
-pub const OAUTH_NONCE_COOKIE_NAME: &str = "registry_oauth_nonce";
+const OAUTH_NONCE_COOKIE_PREFIX: &str = "registry_oauth_nonce_";
 
 /// State retained server-side until GitHub returns to the callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,8 +145,12 @@ pub fn new_browser_nonce() -> String {
     random_url_safe_token()
 }
 
-pub fn browser_nonce_cookie(nonce: String, node_env: NodeEnv) -> Cookie<'static> {
-    Cookie::build((OAUTH_NONCE_COOKIE_NAME, nonce))
+pub fn browser_nonce_cookie_name(state: &str) -> String {
+    format!("{OAUTH_NONCE_COOKIE_PREFIX}{state}")
+}
+
+pub fn browser_nonce_cookie(state: &str, nonce: String, node_env: NodeEnv) -> Cookie<'static> {
+    Cookie::build((browser_nonce_cookie_name(state), nonce))
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(node_env.is_production())
@@ -155,8 +159,8 @@ pub fn browser_nonce_cookie(nonce: String, node_env: NodeEnv) -> Cookie<'static>
         .build()
 }
 
-pub fn expired_browser_nonce_cookie(node_env: NodeEnv) -> Cookie<'static> {
-    Cookie::build((OAUTH_NONCE_COOKIE_NAME, ""))
+pub fn expired_browser_nonce_cookie(state: &str, node_env: NodeEnv) -> Cookie<'static> {
+    Cookie::build((browser_nonce_cookie_name(state), ""))
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(node_env.is_production())
@@ -179,7 +183,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        OAUTH_NONCE_COOKIE_NAME, PendingAuthorization, browser_nonce_cookie,
+        PendingAuthorization, browser_nonce_cookie, browser_nonce_cookie_name,
         github_authorization_url, validate_return_path,
     };
     use crate::config::NodeEnv;
@@ -228,11 +232,19 @@ mod tests {
 
     #[test]
     fn browser_nonce_cookie_is_scoped_to_the_oauth_callback_path() {
-        let cookie = browser_nonce_cookie("nonce".to_string(), NodeEnv::Production);
+        let cookie = browser_nonce_cookie("first-state", "nonce".to_string(), NodeEnv::Production);
 
-        assert_eq!(cookie.name(), OAUTH_NONCE_COOKIE_NAME);
+        assert_eq!(cookie.name(), browser_nonce_cookie_name("first-state"));
         assert_eq!(cookie.path(), Some("/auth/github"));
         assert_eq!(cookie.http_only(), Some(true));
         assert!(cookie.secure().expect("production secure flag"));
+    }
+
+    #[test]
+    fn concurrent_authorizations_use_distinct_nonce_cookie_names() {
+        assert_ne!(
+            browser_nonce_cookie_name("first-state"),
+            browser_nonce_cookie_name("second-state")
+        );
     }
 }

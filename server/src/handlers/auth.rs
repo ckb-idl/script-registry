@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::oauth::{
-        OAUTH_NONCE_COOKIE_NAME, PendingAuthorization, browser_nonce_cookie,
+        PendingAuthorization, browser_nonce_cookie, browser_nonce_cookie_name,
         expired_browser_nonce_cookie, github_authorization_url, new_browser_nonce,
         store_pending_authorization, take_pending_authorization, validate_return_path,
     },
@@ -87,7 +87,8 @@ pub async fn start_github_login(
             "response_mode must be 'redirect' or 'json'".to_string(),
         ))?,
     };
-    let nonce_cookie = browser_nonce_cookie(browser_nonce, state.config.node_env);
+    let nonce_cookie =
+        browser_nonce_cookie(&authorization.state, browser_nonce, state.config.node_env);
     response.headers_mut().append(
         axum::http::header::SET_COOKIE,
         nonce_cookie
@@ -127,8 +128,9 @@ pub async fn complete_github_login(
         .state
         .filter(|value| !value.is_empty())
         .ok_or_else(|| crate::error::AppError::BadRequest("OAuth state is required".to_string()))?;
+    let nonce_cookie_name = browser_nonce_cookie_name(&callback_state);
     let browser_nonce = jar
-        .get(OAUTH_NONCE_COOKIE_NAME)
+        .get(&nonce_cookie_name)
         .map(|cookie| cookie.value())
         .ok_or_else(|| {
             crate::error::AppError::BadRequest("OAuth browser nonce is required".to_string())
@@ -161,7 +163,7 @@ pub async fn complete_github_login(
             .parse()
             .expect("session cookie serializes as a valid header"),
     );
-    let nonce_cookie = expired_browser_nonce_cookie(state.config.node_env);
+    let nonce_cookie = expired_browser_nonce_cookie(&callback_state, state.config.node_env);
     response.headers_mut().append(
         axum::http::header::SET_COOKIE,
         nonce_cookie
