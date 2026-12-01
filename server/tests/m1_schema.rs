@@ -49,6 +49,11 @@ fn assert_database_error(error: Error, code: &str, constraint: &str) {
     assert_eq!(database_error.constraint(), Some(constraint));
 }
 
+fn artifact_storage_key(sha256: &[u8]) -> String {
+    let hex = hex::encode(sha256);
+    format!("sha256/{}/{}/{}", &hex[..2], &hex[2..4], hex)
+}
+
 #[tokio::test]
 async fn m1_schema_enforces_publication_boundaries() {
     let Some(database_url) = test_database_url() else {
@@ -251,12 +256,21 @@ async fn m1_schema_enforces_publication_boundaries() {
 
     let artifact_hash = vec![0x44_u8; 32];
     sqlx::query(
-        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/json', 'sha256/44')",
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/octet-stream', $2)",
     )
     .bind(&artifact_hash)
+    .bind(artifact_storage_key(&artifact_hash))
     .execute(&pool)
     .await
     .expect("insert artifact");
+    let artifact_metadata: (String, String) = sqlx::query_as(
+        "SELECT kind::text, canonicalization::text FROM artifacts WHERE sha256 = $1",
+    )
+    .bind(&artifact_hash)
+    .fetch_one(&pool)
+    .await
+    .expect("read default artifact metadata");
+    assert_eq!(artifact_metadata, ("other".to_string(), "none".to_string()));
     assert!(
         sqlx::query("UPDATE artifacts SET byte_length = 3 WHERE sha256 = $1")
             .bind(artifact_hash)
@@ -338,12 +352,26 @@ async fn m1_schema_enforces_publication_boundaries() {
 
     let idl_hash = vec![0x55_u8; 32];
     sqlx::query(
-        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/json', 'sha256/55')",
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/vnd.ckb-idl+json', $2, 'idl', 'rfc8785')",
     )
     .bind(&idl_hash)
+    .bind(artifact_storage_key(&idl_hash))
     .execute(&pool)
     .await
     .expect("insert IDL artifact");
+    let invalid_artifact_metadata = sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/vnd.ckb-idl+json', $2, 'idl', 'none')",
+    )
+    .bind(vec![0x66_u8; 32])
+    .bind(artifact_storage_key(&[0x66_u8; 32]))
+    .execute(&pool)
+    .await
+    .expect_err("IDL artifacts must use RFC 8785 canonicalization");
+    assert_database_error(
+        invalid_artifact_metadata,
+        "23514",
+        "artifacts_canonicalization_matches_kind",
+    );
     let idl_attachment_id: Uuid = sqlx::query_scalar(
         "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'idl.json') RETURNING id",
     )

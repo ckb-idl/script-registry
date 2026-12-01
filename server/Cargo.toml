@@ -26,6 +26,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 reqwest = { version = "0.12", features = ["json"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
+ckb-idl-cli = "0.1.0"
+sha2 = "0.11"
 utoipa             = { version = "5", features = ["axum_extras", "uuid"] }
 utoipa-axum        = "0.2"                                  # axum 0.8 OpenApi integration
 utoipa-swagger-ui  = { version = "9", features = ["axum"], optional = true }
