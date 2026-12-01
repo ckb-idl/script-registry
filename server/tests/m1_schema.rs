@@ -407,6 +407,18 @@ async fn m1_schema_enforces_publication_boundaries() {
         idl_attachment_with_other_artifact.is_err(),
         "IDL attachments must reference validated IDL artifacts"
     );
+    let missing_idl_attachment = sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'missing-idl.json')",
+    )
+    .bind(release_id)
+    .bind(vec![0x77_u8; 32])
+    .execute(&pool)
+    .await
+    .expect_err("IDL attachments must reject an artifact not visible to the role check");
+    let Error::Database(database_error) = missing_idl_attachment else {
+        panic!("expected a database error for a missing IDL artifact");
+    };
+    assert_eq!(database_error.code().as_deref(), Some("23514"));
     let idl_attachment_id: Uuid = sqlx::query_scalar(
         "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'idl.json') RETURNING id",
     )
@@ -533,7 +545,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         .expect("idempotent duplicate");
     assert_eq!(first, duplicate);
     assert_eq!(
-        get_exact(storage.as_ref(), &first.sha256)
+        get_exact(storage.as_ref(), &first.sha256, first.byte_length)
             .await
             .expect("read stored artifact"),
         bytes
@@ -654,9 +666,13 @@ async fn m1_schema_enforces_publication_boundaries() {
         Err(ArtifactError::Database(_))
     ));
     assert_eq!(
-        get_exact(storage.as_ref(), &database_failure_sha256)
-            .await
-            .expect("orphaned object remains available for reconciliation"),
+        get_exact(
+            storage.as_ref(),
+            &database_failure_sha256,
+            u64::try_from(database_failure_bytes.len()).expect("test length fits u64"),
+        )
+        .await
+        .expect("orphaned object remains available for reconciliation"),
         database_failure_bytes
     );
     let database_failure_row_count: i64 =

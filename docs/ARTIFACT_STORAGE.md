@@ -45,7 +45,7 @@ archive or executable.
 ## Initial operational limits
 
 These are registry operational limits, not changes to the IDL wire protocol.
-They are configuration values with the following M1 defaults.
+They are fixed M1 limits; the server does not load them from configuration.
 
 | Input | Maximum bytes |
 | --- | ---: |
@@ -58,7 +58,9 @@ They are configuration values with the following M1 defaults.
 | Whole upload request | 20,971,520 |
 
 The canonical-IDL maximum matches the provisional CKB IDL resource limit.
-All limits are checked before proportional parsing, allocation, or persistence.
+Per-kind limits are checked before proportional parsing or persistence. The
+whole-request limit applies to bytes already in memory; a future upload endpoint
+must reject oversized request bodies before buffering them.
 
 ## Storage and database consistency
 

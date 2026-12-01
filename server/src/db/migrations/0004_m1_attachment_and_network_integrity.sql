@@ -27,19 +27,14 @@ BEGIN
         FROM artifacts
         WHERE sha256 = NEW.artifact_sha256;
 
-    -- The foreign key reports a missing artifact with its normal error.
-    IF NOT FOUND THEN
-        RETURN NEW;
-    END IF;
-
     IF NEW.role = 'idl'
-        AND (stored_kind <> 'idl' OR stored_canonicalization <> 'rfc8785') THEN
+        AND (NOT FOUND OR stored_kind <> 'idl' OR stored_canonicalization <> 'rfc8785') THEN
         RAISE EXCEPTION 'IDL attachments require an RFC 8785 canonicalized IDL artifact'
             USING ERRCODE = '23514';
     END IF;
 
     IF NEW.role = 'binding_manifest'
-        AND (stored_kind <> 'binding_manifest' OR stored_canonicalization <> 'rfc8785') THEN
+        AND (NOT FOUND OR stored_kind <> 'binding_manifest' OR stored_canonicalization <> 'rfc8785') THEN
         RAISE EXCEPTION 'binding manifest attachments require an RFC 8785 canonicalized binding manifest artifact'
             USING ERRCODE = '23514';
     END IF;

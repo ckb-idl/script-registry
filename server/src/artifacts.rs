@@ -224,21 +224,22 @@ impl ArtifactService {
         self.ensure_stored_bytes_at_digest(validated.sha256, &validated.bytes)
             .await?;
 
-        let record = match self.insert_if_absent(&validated, &storage_key).await? {
-            Some(record) => record,
-            None => self
-                .find_by_digest(validated.sha256)
-                .await?
-                .ok_or_else(|| {
-                    ArtifactError::Database(
-                        "artifact disappeared after insert conflict".to_string(),
-                    )
-                })?,
-        };
-
-        self.ensure_metadata_matches(&record, &validated, &storage_key)?;
-        self.ensure_stored_bytes(&record, &validated.bytes).await?;
-        Ok(record)
+        match self.insert_if_absent(&validated, &storage_key).await? {
+            Some(record) => Ok(record),
+            None => {
+                let record = self
+                    .find_by_digest(validated.sha256)
+                    .await?
+                    .ok_or_else(|| {
+                        ArtifactError::Database(
+                            "artifact disappeared after insert conflict".to_string(),
+                        )
+                    })?;
+                self.ensure_metadata_matches(&record, &validated, &storage_key)?;
+                self.ensure_stored_bytes(&record, &validated.bytes).await?;
+                Ok(record)
+            }
+        }
     }
 
     /// Retrieves exact stored bytes only when database metadata and content
@@ -260,7 +261,7 @@ impl ArtifactService {
             });
         }
 
-        let bytes = match get_exact(self.storage.as_ref(), &sha256).await {
+        let bytes = match get_exact(self.storage.as_ref(), &sha256, record.byte_length).await {
             Ok(bytes) => bytes,
             Err(ArtifactStorageError::NotFound { .. }) => {
                 return Err(ArtifactError::StorageCorruption {
@@ -361,7 +362,8 @@ impl ArtifactService {
         sha256: [u8; 32],
         expected: &[u8],
     ) -> Result<(), ArtifactError> {
-        let actual = get_exact(self.storage.as_ref(), &sha256).await?;
+        let expected_size = u64::try_from(expected.len()).expect("usize always fits in u64");
+        let actual = get_exact(self.storage.as_ref(), &sha256, expected_size).await?;
         if actual == expected {
             Ok(())
         } else {

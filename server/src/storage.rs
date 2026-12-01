@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use object_store::{
-    ObjectStore, ObjectStoreExt, PutMode, PutOptions, aws::AmazonS3Builder, local::LocalFileSystem,
+    GetOptions, ObjectStore, PutMode, PutOptions, aws::AmazonS3Builder, local::LocalFileSystem,
     path::Path,
 };
 use thiserror::Error;
@@ -73,6 +73,12 @@ pub enum PutIfAbsent {
 pub enum ArtifactStorageError {
     #[error("artifact {digest} was not found")]
     NotFound { digest: String },
+    #[error("artifact {digest} is {actual} bytes, expected {expected}")]
+    UnexpectedSize {
+        digest: String,
+        expected: u64,
+        actual: u64,
+    },
     #[error("object-store {operation} failed for artifact {digest}: {message}")]
     Backend {
         operation: &'static str,
@@ -107,15 +113,28 @@ pub async fn put_if_absent(
     }
 }
 
-/// Reads the exact object bytes stored at a digest-derived path.
+/// Reads an object at a digest-derived path only when its reported size matches
+/// the expected size. The bounded range prevents an oversized response from
+/// being collected into memory if a backend ignores its reported metadata.
 pub async fn get_exact(
     store: &dyn ObjectStore,
     sha256: &[u8; 32],
+    expected_size: u64,
 ) -> Result<Vec<u8>, ArtifactStorageError> {
     let path = artifact_path(sha256);
     let digest = hex_prefixed(sha256);
+    let range_end = expected_size
+        .checked_add(1)
+        .ok_or_else(|| ArtifactStorageError::Backend {
+            operation: "validate range",
+            digest: digest.clone(),
+            message: "expected object size exceeds the supported range".to_string(),
+        })?;
 
-    let result = match store.get(&path).await {
+    let result = match store
+        .get_opts(&path, GetOptions::new().with_range(Some(0..range_end)))
+        .await
+    {
         Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => {
             return Err(ArtifactStorageError::NotFound { digest });
@@ -128,6 +147,32 @@ pub async fn get_exact(
             });
         }
     };
+
+    let actual_size = u64::try_from(result.meta.size).expect("object sizes fit in u64");
+    if actual_size != expected_size {
+        return Err(ArtifactStorageError::UnexpectedSize {
+            digest,
+            expected: expected_size,
+            actual: actual_size,
+        });
+    }
+
+    let returned_size = result
+        .range
+        .end
+        .checked_sub(result.range.start)
+        .ok_or_else(|| ArtifactStorageError::Backend {
+            operation: "validate range",
+            digest: hex_prefixed(sha256),
+            message: "object store returned an invalid byte range".to_string(),
+        })?;
+    if returned_size != expected_size {
+        return Err(ArtifactStorageError::UnexpectedSize {
+            digest: hex_prefixed(sha256),
+            expected: expected_size,
+            actual: returned_size,
+        });
+    }
 
     result
         .bytes()
@@ -187,7 +232,7 @@ mod tests {
             PutIfAbsent::AlreadyPresent
         );
         assert_eq!(
-            get_exact(store.as_ref(), &digest)
+            get_exact(store.as_ref(), &digest, 5)
                 .await
                 .expect("read object"),
             b"first"
@@ -202,8 +247,28 @@ mod tests {
         let digest = [0x99; 32];
 
         assert!(matches!(
-            get_exact(store.as_ref(), &digest).await,
+            get_exact(store.as_ref(), &digest, 0).await,
             Err(ArtifactStorageError::NotFound { .. })
+        ));
+
+        fs::remove_dir_all(root).expect("remove test storage root");
+    }
+
+    #[tokio::test]
+    async fn oversized_object_is_rejected_before_collection() {
+        let (store, root) = local_store();
+        let digest = [0x77; 32];
+        put_if_absent(store.as_ref(), &digest, b"oversized".to_vec())
+            .await
+            .expect("write object");
+
+        assert!(matches!(
+            get_exact(store.as_ref(), &digest, 1).await,
+            Err(ArtifactStorageError::UnexpectedSize {
+                expected: 1,
+                actual: 9,
+                ..
+            })
         ));
 
         fs::remove_dir_all(root).expect("remove test storage root");
