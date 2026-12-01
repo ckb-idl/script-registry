@@ -1,5 +1,6 @@
 pub mod app;
 pub mod artifacts;
+pub mod auth;
 pub mod cache;
 pub mod config;
 pub mod db;

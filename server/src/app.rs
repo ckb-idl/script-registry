@@ -9,6 +9,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     error::HttpResult,
+    handlers::auth::start_github_login,
     handlers::health::{health, ready},
     middleware::{rate_limit, request_id, tracing},
     state::AppState,
@@ -18,6 +19,7 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
     let cors = crate::middleware::cors::layer(&state.config)?;
 
     let app = Router::new()
+        .route("/auth/github", get(start_github_login))
         .route("/health", get(health))
         .route("/health/ready", get(ready));
 

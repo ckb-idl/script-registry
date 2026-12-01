@@ -43,7 +43,6 @@ pub struct Config {
     pub trust_proxy_headers: bool,
     pub trusted_proxy_ips: Vec<IpAddr>,
     pub redis_default_ttl: u64,
-    pub jwt_access_secret: String,
     pub github_oauth_client_id: String,
     pub github_oauth_client_secret: String,
     pub github_oauth_callback_url: String,
@@ -81,7 +80,6 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("trusted_proxy_ips", &self.trusted_proxy_ips)
             .field("redis_default_ttl", &self.redis_default_ttl)
-            .field("jwt_access_secret", &"[REDACTED]")
             .field("github_oauth_client_id", &self.github_oauth_client_id)
             .field("github_oauth_client_secret", &"[REDACTED]")
             .field("github_oauth_callback_url", &self.github_oauth_callback_url)
@@ -148,19 +146,11 @@ impl Config {
         }
         let redis_default_ttl = optional_parse("REDIS_DEFAULT_TTL", 900_u64)?;
 
-        let jwt_access_secret = required("JWT_ACCESS_SECRET")?;
-        if jwt_access_secret.chars().count() < 32 {
-            return Err(AppError::Config(
-                "JWT_ACCESS_SECRET must be at least 32 characters".to_string(),
-            ));
-        }
-
         let github_oauth_client_id = required("GITHUB_OAUTH_CLIENT_ID")?;
         let github_oauth_client_secret = required("GITHUB_OAUTH_CLIENT_SECRET")?;
         let github_oauth_callback_url = required("GITHUB_OAUTH_CALLBACK_URL")?;
 
         for (name, value) in [
-            ("JWT_ACCESS_SECRET", &jwt_access_secret),
             ("GITHUB_OAUTH_CLIENT_ID", &github_oauth_client_id),
             ("GITHUB_OAUTH_CLIENT_SECRET", &github_oauth_client_secret),
         ] {
@@ -226,7 +216,6 @@ impl Config {
             trust_proxy_headers,
             trusted_proxy_ips,
             redis_default_ttl,
-            jwt_access_secret,
             github_oauth_client_id,
             github_oauth_client_secret,
             github_oauth_callback_url,
@@ -386,7 +375,7 @@ mod tests {
         assert!(
             reject_local_development_value(
                 NodeEnv::Production,
-                "JWT_ACCESS_SECRET",
+                "GITHUB_OAUTH_CLIENT_SECRET",
                 "local-development-secret"
             )
             .is_err()
@@ -394,7 +383,7 @@ mod tests {
         assert!(
             reject_local_development_value(
                 NodeEnv::Development,
-                "JWT_ACCESS_SECRET",
+                "GITHUB_OAUTH_CLIENT_SECRET",
                 "local-development-secret"
             )
             .is_ok()
