@@ -20,17 +20,19 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/health/ready", get(ready));
-    let app = tracing::apply::<AppState>(app);
 
     #[cfg(feature = "swagger-ui")]
     let app = app.merge(SwaggerUi::new("/api-docs").url("/openapi.json", ApiDoc::openapi()));
 
-    Ok(app
+    let app = app
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             rate_limit::rate_limit,
         ))
-        .layer(cors)
+        .layer(cors);
+    let app = tracing::apply::<AppState>(app);
+
+    Ok(app
         .layer(axum_middleware::from_fn(request_id::request_id))
         .with_state(state))
 }

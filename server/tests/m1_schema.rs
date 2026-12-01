@@ -1,6 +1,15 @@
-use std::env;
+use std::{env, fs, sync::Arc};
 
+use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
+use script_registry_server::{
+    artifacts::{
+        ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
+        EXECUTABLE_MEDIA_TYPE,
+    },
+    storage::{ArtifactStorageError, artifact_path, get_exact},
+};
+use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
 use uuid::Uuid;
 
@@ -47,6 +56,11 @@ fn assert_database_error(error: Error, code: &str, constraint: &str) {
 
     assert_eq!(database_error.code().as_deref(), Some(code));
     assert_eq!(database_error.constraint(), Some(constraint));
+}
+
+fn artifact_storage_key(sha256: &[u8]) -> String {
+    let hex = hex::encode(sha256);
+    format!("sha256/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
 #[tokio::test]
@@ -140,6 +154,21 @@ async fn m1_schema_enforces_publication_boundaries() {
     .await
     .expect("count IDL artifacts");
     assert_eq!(idl_artifact_count, 0, "releases without IDL are valid");
+
+    sqlx::query("UPDATE networks SET display_name = 'CKB Testnet renamed' WHERE id = $1")
+        .bind(network_id)
+        .execute(&pool)
+        .await
+        .expect("network display names remain editable");
+    assert!(
+        sqlx::query("UPDATE networks SET genesis_hash = $1 WHERE id = $2")
+            .bind(vec![0x34_u8; 32])
+            .bind(network_id)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "network genesis hashes must be immutable"
+    );
 
     let duplicate_version = sqlx::query(
             "INSERT INTO releases (package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, '0.1.0')",
@@ -251,15 +280,24 @@ async fn m1_schema_enforces_publication_boundaries() {
 
     let artifact_hash = vec![0x44_u8; 32];
     sqlx::query(
-        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/json', 'sha256/44')",
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/octet-stream', $2)",
     )
     .bind(&artifact_hash)
+    .bind(artifact_storage_key(&artifact_hash))
     .execute(&pool)
     .await
     .expect("insert artifact");
+    let artifact_metadata: (String, String) = sqlx::query_as(
+        "SELECT kind::text, canonicalization::text FROM artifacts WHERE sha256 = $1",
+    )
+    .bind(&artifact_hash)
+    .fetch_one(&pool)
+    .await
+    .expect("read default artifact metadata");
+    assert_eq!(artifact_metadata, ("other".to_string(), "none".to_string()));
     assert!(
         sqlx::query("UPDATE artifacts SET byte_length = 3 WHERE sha256 = $1")
-            .bind(artifact_hash)
+            .bind(&artifact_hash.clone())
             .execute(&pool)
             .await
             .is_err(),
@@ -338,12 +376,49 @@ async fn m1_schema_enforces_publication_boundaries() {
 
     let idl_hash = vec![0x55_u8; 32];
     sqlx::query(
-        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key) VALUES ($1, 2, 'application/json', 'sha256/55')",
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/vnd.ckb-idl+json', $2, 'idl', 'rfc8785')",
     )
     .bind(&idl_hash)
+    .bind(artifact_storage_key(&idl_hash))
     .execute(&pool)
     .await
     .expect("insert IDL artifact");
+    let invalid_artifact_metadata = sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/vnd.ckb-idl+json', $2, 'idl', 'none')",
+    )
+    .bind(vec![0x66_u8; 32])
+    .bind(artifact_storage_key(&[0x66_u8; 32]))
+    .execute(&pool)
+    .await
+    .expect_err("IDL artifacts must use RFC 8785 canonicalization");
+    assert_database_error(
+        invalid_artifact_metadata,
+        "23514",
+        "artifacts_canonicalization_matches_kind",
+    );
+    let idl_attachment_with_other_artifact = sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'not-idl.json')",
+    )
+    .bind(release_id)
+    .bind(&artifact_hash)
+    .execute(&pool)
+    .await;
+    assert!(
+        idl_attachment_with_other_artifact.is_err(),
+        "IDL attachments must reference validated IDL artifacts"
+    );
+    let missing_idl_attachment = sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'missing-idl.json')",
+    )
+    .bind(release_id)
+    .bind(vec![0x77_u8; 32])
+    .execute(&pool)
+    .await
+    .expect_err("IDL attachments must reject an artifact not visible to the role check");
+    let Error::Database(database_error) = missing_idl_attachment else {
+        panic!("expected a database error for a missing IDL artifact");
+    };
+    assert_eq!(database_error.code().as_deref(), Some("23514"));
     let idl_attachment_id: Uuid = sqlx::query_scalar(
         "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'idl', 'idl.json') RETURNING id",
     )
@@ -406,4 +481,214 @@ async fn m1_schema_enforces_publication_boundaries() {
             .is_err(),
         "audit events must be append-only"
     );
+
+    let storage_root = std::env::temp_dir().join(format!("registry-artifacts-{}", Uuid::new_v4()));
+    fs::create_dir_all(&storage_root).expect("create artifact storage root");
+    let storage = Arc::new(LocalFileSystem::new_with_prefix(&storage_root).expect("local store"));
+    let service = ArtifactService::new(storage.clone(), pool.clone(), ArtifactLimits::default());
+    let bytes = b"content-addressed artifact".to_vec();
+
+    let conflicting_bytes = b"validated artifact bytes".to_vec();
+    let conflicting_sha256: [u8; 32] = Sha256::digest(&conflicting_bytes).into();
+    storage
+        .put(
+            &artifact_path(&conflicting_sha256),
+            b"xxxxxxxxxxxxxxxxxxxxxxxx".to_vec().into(),
+        )
+        .await
+        .expect("seed conflicting object");
+    assert!(matches!(
+        service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Other,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(conflicting_sha256),
+                bytes: conflicting_bytes,
+            })
+            .await,
+        Err(ArtifactError::StoredBytesConflict { .. })
+    ));
+    let conflicting_row_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE sha256 = $1")
+            .bind(conflicting_sha256.to_vec())
+            .fetch_one(&pool)
+            .await
+            .expect("count conflicting artifact rows");
+    assert_eq!(
+        conflicting_row_count, 0,
+        "conflicting stored bytes must not create artifact metadata"
+    );
+
+    let release_artifact_count_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_artifacts")
+            .fetch_one(&pool)
+            .await
+            .expect("count release artifacts before standalone persistence");
+
+    let first = service
+        .persist(ArtifactInput {
+            kind: ArtifactKind::Other,
+            media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+            expected_sha256: None,
+            bytes: bytes.clone(),
+        })
+        .await
+        .expect("store artifact");
+    let duplicate = service
+        .persist(ArtifactInput {
+            kind: ArtifactKind::Other,
+            media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+            expected_sha256: Some(first.sha256),
+            bytes: bytes.clone(),
+        })
+        .await
+        .expect("idempotent duplicate");
+    assert_eq!(first, duplicate);
+    assert_eq!(
+        get_exact(storage.as_ref(), &first.sha256, first.byte_length)
+            .await
+            .expect("read stored artifact"),
+        bytes
+    );
+    let retrieved = service
+        .retrieve(first.sha256)
+        .await
+        .expect("retrieve exact stored artifact");
+    assert_eq!(retrieved.record, first);
+    assert_eq!(retrieved.bytes, bytes);
+    assert!(matches!(
+        service.retrieve([0_u8; 32]).await,
+        Err(ArtifactError::NotFound { .. })
+    ));
+    let release_artifact_count_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM release_artifacts")
+            .fetch_one(&pool)
+            .await
+            .expect("count release artifacts after standalone persistence");
+    assert_eq!(
+        release_artifact_count_after, release_artifact_count_before,
+        "artifact storage must not attach artifacts to releases"
+    );
+
+    assert!(matches!(
+        service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Executable,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(first.sha256),
+                bytes,
+            })
+            .await,
+        Err(ArtifactError::MetadataConflict { .. })
+    ));
+
+    let missing_bytes = b"database row without an object".to_vec();
+    let missing_sha256: [u8; 32] = Sha256::digest(&missing_bytes).into();
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, $2, 'application/octet-stream', $3, 'other', 'none')",
+    )
+    .bind(missing_sha256.to_vec())
+    .bind(i64::try_from(missing_bytes.len()).expect("test length fits i64"))
+    .bind(artifact_storage_key(&missing_sha256))
+    .execute(&pool)
+    .await
+    .expect("insert row with deliberately missing object");
+    assert!(matches!(
+        service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Other,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(missing_sha256),
+                bytes: missing_bytes,
+            })
+            .await,
+        Err(ArtifactError::Storage(
+            ArtifactStorageError::NotFound { .. }
+        ))
+    ));
+    assert!(matches!(
+        service.retrieve(missing_sha256).await,
+        Err(ArtifactError::StorageCorruption { .. })
+    ));
+
+    let failed_root =
+        std::env::temp_dir().join(format!("registry-artifacts-fail-{}", Uuid::new_v4()));
+    fs::create_dir_all(&failed_root).expect("create failing storage root");
+    let failed_storage =
+        Arc::new(LocalFileSystem::new_with_prefix(&failed_root).expect("failing local store"));
+    fs::remove_dir_all(&failed_root).expect("remove failing storage root");
+    fs::write(&failed_root, b"not a directory").expect("replace failing storage root with file");
+    let failing_service =
+        ArtifactService::new(failed_storage, pool.clone(), ArtifactLimits::default());
+    let failed_bytes = b"storage write failure".to_vec();
+    let failed_sha256: [u8; 32] = Sha256::digest(&failed_bytes).into();
+    assert!(matches!(
+        failing_service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Other,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(failed_sha256),
+                bytes: failed_bytes,
+            })
+            .await,
+        Err(ArtifactError::Storage(ArtifactStorageError::Backend { .. }))
+    ));
+    let failed_row_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE sha256 = $1")
+            .bind(failed_sha256.to_vec())
+            .fetch_one(&pool)
+            .await
+            .expect("count failed storage artifact rows");
+    assert_eq!(
+        failed_row_count, 0,
+        "failed storage writes must not create database rows"
+    );
+    fs::remove_file(&failed_root).expect("remove failing storage marker");
+
+    let database_failure_bytes = b"database insert failure after object write".to_vec();
+    let database_failure_sha256: [u8; 32] = Sha256::digest(&database_failure_bytes).into();
+    let database_failure_hex = hex::encode(database_failure_sha256);
+    sqlx::query(&format!(
+        "ALTER TABLE artifacts ADD CONSTRAINT artifacts_test_reject_digest CHECK (encode(sha256, 'hex') <> '{database_failure_hex}')"
+    ))
+    .execute(&pool)
+    .await
+    .expect("install database failure constraint");
+    assert!(matches!(
+        service
+            .persist(ArtifactInput {
+                kind: ArtifactKind::Other,
+                media_type: EXECUTABLE_MEDIA_TYPE.to_owned(),
+                expected_sha256: Some(database_failure_sha256),
+                bytes: database_failure_bytes.clone(),
+            })
+            .await,
+        Err(ArtifactError::Database(_))
+    ));
+    assert_eq!(
+        get_exact(
+            storage.as_ref(),
+            &database_failure_sha256,
+            u64::try_from(database_failure_bytes.len()).expect("test length fits u64"),
+        )
+        .await
+        .expect("orphaned object remains available for reconciliation"),
+        database_failure_bytes
+    );
+    let database_failure_row_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE sha256 = $1")
+            .bind(database_failure_sha256.to_vec())
+            .fetch_one(&pool)
+            .await
+            .expect("count database-failed artifact rows");
+    assert_eq!(
+        database_failure_row_count, 0,
+        "database insertion failures must not leave dangling references"
+    );
+    sqlx::query("ALTER TABLE artifacts DROP CONSTRAINT artifacts_test_reject_digest")
+        .execute(&pool)
+        .await
+        .expect("remove database failure constraint");
+
+    fs::remove_dir_all(storage_root).expect("remove artifact storage root");
 }
