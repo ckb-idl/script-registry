@@ -1,6 +1,13 @@
-use std::{env, fs, sync::Arc};
+use std::{env, fs, net::IpAddr, sync::Arc};
 
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
+use script_registry_server::auth::{
+    NamespacePermission, authorization::require_namespace_permission,
+};
 use script_registry_server::db::database;
 use script_registry_server::{
     artifacts::{
@@ -12,7 +19,15 @@ use script_registry_server::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
+use tower::ServiceExt;
 use uuid::Uuid;
+
+use script_registry_server::{
+    app::build_app,
+    auth::session::create_session,
+    config::{Config, NodeEnv},
+    state::AppState,
+};
 
 fn test_database_url() -> Option<String> {
     let url = env::var("TEST_DATABASE_URL").ok()?;
@@ -25,6 +40,44 @@ fn test_database_url() -> Option<String> {
     );
 
     Some(url)
+}
+
+fn test_redis_url() -> Option<String> {
+    env::var("TEST_REDIS_URL").ok()
+}
+
+fn test_config() -> Config {
+    Config {
+        node_env: NodeEnv::Development,
+        port: 3000,
+        db_host: "127.0.0.1".to_string(),
+        db_port: 5432,
+        db_user: "registry".to_string(),
+        db_password: "registry-test-password".to_string(),
+        db_name: "script_registry_test".to_string(),
+        db_ssl: false,
+        redis_host: "127.0.0.1".to_string(),
+        redis_port: 6379,
+        redis_password: None,
+        redis_tls: false,
+        trust_proxy_headers: false,
+        trusted_proxy_ips: Vec::<IpAddr>::new(),
+        redis_default_ttl: 900,
+        github_oauth_client_id: "test-client".to_string(),
+        github_oauth_client_secret: "test-secret".to_string(),
+        github_oauth_callback_url: "http://localhost:3000/auth/github/callback".to_string(),
+        storage_provider: "local".to_string(),
+        object_store_dir: ".local/test-object-storage".to_string(),
+        storage_bucket: String::new(),
+        storage_region: "us-east-1".to_string(),
+        storage_endpoint: None,
+        storage_access_key_id: None,
+        storage_secret_access_key: None,
+        storage_public_base_url: "http://localhost:3000".to_string(),
+        cors_origin: "*".to_string(),
+        app_version: "test".to_string(),
+        jobs_redis_db: 2,
+    }
 }
 
 async fn reset_database(pool: &PgPool) {
@@ -156,6 +209,34 @@ async fn m1_schema_enforces_publication_boundaries() {
     .expect("count IDL artifacts");
     assert_eq!(idl_artifact_count, 0, "releases without IDL are valid");
 
+    require_namespace_permission(
+        &pool,
+        publisher_id,
+        namespace_id,
+        NamespacePermission::Publish,
+    )
+    .await
+    .expect("namespace owner may publish");
+    require_namespace_permission(
+        &pool,
+        publisher_id,
+        namespace_id,
+        NamespacePermission::ManageMembers,
+    )
+    .await
+    .expect("namespace owner may manage memberships");
+    assert!(
+        require_namespace_permission(
+            &pool,
+            Uuid::new_v4(),
+            namespace_id,
+            NamespacePermission::Publish,
+        )
+        .await
+        .is_err(),
+        "publishers without namespace membership are denied"
+    );
+
     let github_account = upsert_github_publisher(
         &pool,
         GitHubIdentity::new(
@@ -190,6 +271,85 @@ async fn m1_schema_enforces_publication_boundaries() {
     .await
     .expect("read refreshed GitHub login");
     assert_eq!(refreshed_login, "octocat-renamed");
+
+    if let Some(redis_url) = test_redis_url() {
+        let redis_client = redis::Client::open(redis_url).expect("open test Redis client");
+        let redis = redis_client
+            .get_connection_manager()
+            .await
+            .expect("connect test Redis");
+        let auth_storage_root =
+            std::env::temp_dir().join(format!("registry-auth-{}", Uuid::new_v4()));
+        fs::create_dir_all(&auth_storage_root).expect("create auth storage root");
+        let auth_storage = Arc::new(
+            LocalFileSystem::new_with_prefix(&auth_storage_root).expect("create auth storage"),
+        );
+        let auth_state = AppState::new(test_config(), pool.clone(), redis, auth_storage);
+
+        let unauthenticated = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/me")
+                    .body(Body::empty())
+                    .expect("build unauthenticated request"),
+            )
+            .await
+            .expect("serve unauthenticated request");
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let invalid_session = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/me")
+                    .header("cookie", "registry_session=not-a-session")
+                    .body(Body::empty())
+                    .expect("build invalid-session request"),
+            )
+            .await
+            .expect("serve invalid-session request");
+        assert_eq!(invalid_session.status(), StatusCode::UNAUTHORIZED);
+
+        let mut redis = auth_state.redis.clone();
+        let active_session = create_session(&mut redis, github_account.publisher_id)
+            .await
+            .expect("create active session");
+        let authenticated = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/me")
+                    .header("cookie", format!("registry_session={active_session}"))
+                    .body(Body::empty())
+                    .expect("build authenticated request"),
+            )
+            .await
+            .expect("serve authenticated request");
+        assert_eq!(authenticated.status(), StatusCode::OK);
+
+        sqlx::query("UPDATE publishers SET status = 'disabled' WHERE id = $1")
+            .bind(github_account.publisher_id)
+            .execute(&pool)
+            .await
+            .expect("disable publisher");
+        let disabled = build_app(auth_state)
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/auth/me")
+                    .header("cookie", format!("registry_session={active_session}"))
+                    .body(Body::empty())
+                    .expect("build disabled-publisher request"),
+            )
+            .await
+            .expect("serve disabled-publisher request");
+        assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+
+        fs::remove_dir_all(auth_storage_root).expect("remove auth storage root");
+    } else {
+        eprintln!("skipping auth session integration assertions: TEST_REDIS_URL is unset");
+    }
 
     sqlx::query("UPDATE networks SET display_name = 'CKB Testnet renamed' WHERE id = $1")
         .bind(network_id)

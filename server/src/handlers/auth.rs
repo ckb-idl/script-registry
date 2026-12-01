@@ -1,10 +1,13 @@
 use axum::{
+    Json,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::cookie::CookieJar;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use uuid::Uuid;
 
 use crate::{
     auth::oauth::{
@@ -23,6 +26,9 @@ use crate::{
 pub struct GitHubLoginQuery {
     /// The approved registry path to return to after the callback.
     pub return_to: Option<String>,
+    /// `redirect` is the browser default. `json` lets API clients open the
+    /// generated GitHub URL themselves.
+    pub response_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -32,18 +38,32 @@ pub struct GitHubCallbackQuery {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct GitHubAuthorizationResponse {
+    pub authorization_url: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AuthenticatedPublisherResponse {
+    pub publisher_id: Uuid,
+    pub display_name: String,
+    pub github_login: String,
+    pub avatar_url: Option<String>,
+}
+
 #[utoipa::path(
     get,
     path = "/auth/github",
     params(GitHubLoginQuery),
     responses(
-        (status = 307, description = "Redirects to GitHub OAuth authorization")
+        (status = 200, description = "Returns a GitHub authorization URL for API clients", body = GitHubAuthorizationResponse),
+        (status = 307, description = "Redirects browsers to GitHub OAuth authorization")
     )
 )]
 pub async fn start_github_login(
     State(state): State<AppState>,
     Query(query): Query<GitHubLoginQuery>,
-) -> HttpResult<Redirect> {
+) -> HttpResult<Response> {
     let return_path = validate_return_path(query.return_to.as_deref())?;
     let authorization = PendingAuthorization::new(return_path);
     let redirect_url = github_authorization_url(
@@ -55,7 +75,16 @@ pub async fn start_github_login(
     let mut redis = state.redis.clone();
     store_pending_authorization(&mut redis, &authorization).await?;
 
-    Ok(Redirect::temporary(&redirect_url))
+    match query.response_mode.as_deref().unwrap_or("redirect") {
+        "redirect" => Ok(Redirect::temporary(&redirect_url).into_response()),
+        "json" => Ok(Json(GitHubAuthorizationResponse {
+            authorization_url: redirect_url,
+        })
+        .into_response()),
+        _ => Err(crate::error::AppError::BadRequest(
+            "response_mode must be 'redirect' or 'json'".to_string(),
+        )),
+    }
 }
 
 #[utoipa::path(
@@ -138,4 +167,48 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> HttpResult
             .expect("expired session cookie serializes as a valid header"),
     );
     Ok(response)
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/me",
+    security(("cookieAuth" = [])),
+    responses(
+        (status = 200, description = "Current authenticated publisher", body = AuthenticatedPublisherResponse),
+        (status = 401, description = "Session is missing, invalid, or expired"),
+        (status = 403, description = "Publisher is disabled")
+    )
+)]
+pub async fn current_publisher(
+    State(state): State<AppState>,
+    publisher: crate::auth::AuthenticatedPublisher,
+) -> HttpResult<Json<AuthenticatedPublisherResponse>> {
+    let row = sqlx::query_as::<_, AuthenticatedPublisherRow>(
+        "SELECT publishers.display_name, publisher_identities.provider_login AS github_login, \
+         publisher_identities.avatar_url \
+         FROM publishers \
+         INNER JOIN publisher_identities ON publisher_identities.publisher_id = publishers.id \
+         WHERE publishers.id = $1 AND publisher_identities.provider = 'github'",
+    )
+    .bind(publisher.publisher_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(crate::error::AppError::from)?
+    .ok_or_else(|| {
+        crate::error::AppError::Unauthorized("session is invalid or expired".to_string())
+    })?;
+
+    Ok(Json(AuthenticatedPublisherResponse {
+        publisher_id: publisher.publisher_id,
+        display_name: row.display_name,
+        github_login: row.github_login,
+        avatar_url: row.avatar_url,
+    }))
+}
+
+#[derive(FromRow)]
+struct AuthenticatedPublisherRow {
+    display_name: String,
+    github_login: String,
+    avatar_url: Option<String>,
 }

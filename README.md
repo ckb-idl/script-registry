@@ -31,6 +31,11 @@ starting. Local credentials are development-only defaults. Use distinct secrets
 and HTTPS endpoints in deployed environments. `GET /health` reports process
 liveness; `GET /health/ready` checks PostgreSQL, Redis, and object storage.
 
+Interactive API documentation is available at `http://localhost:3000/api-docs/`
+and the generated OpenAPI JSON at `http://localhost:3000/openapi.json`. See
+[API reference and local authentication testing](docs/API.md) for GitHub OAuth
+setup and a Swagger-based session test.
+
 ## Local object storage
 
 The Rust `object_store` crate uses `LocalFileSystem` directly by default. The
@@ -117,11 +122,13 @@ inside Compose PostgreSQL, then point `TEST_DATABASE_URL` at it:
 ```sh
 docker compose exec postgres createdb -U registry script_registry_test
 TEST_DATABASE_URL=postgres://registry:registry-local-password@localhost:5432/script_registry_test \
+TEST_REDIS_URL=redis://127.0.0.1:6380/15 \
   cargo test --manifest-path server/Cargo.toml --test m1_schema --locked
 ```
 
 Do not set `TEST_DATABASE_URL` to `script_registry`; the test refuses every
-database name except `script_registry_test`.
+database name except `script_registry_test`. `TEST_REDIS_URL` enables the
+Redis-backed authentication contract assertions; CI provides both test services.
 
 CI runs formatting, tests, build, and Compose configuration validation on pushes
 to `dev` and `master`, and pull requests targeting either branch.

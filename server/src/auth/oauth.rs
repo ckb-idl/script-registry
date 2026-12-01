@@ -10,7 +10,7 @@ use crate::error::{AppError, HttpResult};
 
 const GITHUB_AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const STATE_TTL_SECONDS: u64 = 600;
-const DEFAULT_RETURN_PATH: &str = "/";
+const DEFAULT_RETURN_PATH: &str = "/api-docs/";
 
 /// State retained server-side until GitHub returns to the callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +45,8 @@ impl PendingAuthorization {
 /// arbitrary callback query values.
 pub fn validate_return_path(return_to: Option<&str>) -> HttpResult<String> {
     match return_to {
-        None | Some(DEFAULT_RETURN_PATH) => Ok(DEFAULT_RETURN_PATH.to_string()),
+        None => Ok(DEFAULT_RETURN_PATH.to_string()),
+        Some("/") | Some("/api-docs/") => Ok(return_to.expect("matched Some").to_string()),
         Some(_) => Err(AppError::BadRequest(
             "return_to must be an approved relative registry path".to_string(),
         )),
@@ -129,7 +130,7 @@ mod tests {
 
     #[test]
     fn authorization_uses_pkce_s256_and_preserves_state() {
-        let authorization = PendingAuthorization::new("/".to_string());
+        let authorization = PendingAuthorization::new("/api-docs/".to_string());
         let url = github_authorization_url(
             "client-id",
             "http://localhost:3000/auth/github/callback",
@@ -155,8 +156,15 @@ mod tests {
 
     #[test]
     fn return_path_is_allowlisted() {
-        assert_eq!(validate_return_path(None).expect("default path"), "/");
+        assert_eq!(
+            validate_return_path(None).expect("default path"),
+            "/api-docs/"
+        );
         assert_eq!(validate_return_path(Some("/")).expect("root path"), "/");
+        assert_eq!(
+            validate_return_path(Some("/api-docs/")).expect("Swagger path"),
+            "/api-docs/"
+        );
         assert!(validate_return_path(Some("https://attacker.example")).is_err());
         assert!(validate_return_path(Some("//attacker.example")).is_err());
     }

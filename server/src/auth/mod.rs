@@ -7,6 +7,7 @@
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod authorization;
 pub mod oauth;
 pub mod publishers;
 pub mod session;
@@ -93,6 +94,15 @@ pub enum NamespacePermission {
     ManageMembers,
 }
 
+impl NamespacePermission {
+    fn is_granted_by(self, role: &str) -> bool {
+        match self {
+            Self::Publish => matches!(role, "owner" | "publisher"),
+            Self::ManageMembers => role == "owner",
+        }
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AuthIdentityError {
     #[error("{field} must contain between 1 and 256 characters")]
@@ -140,5 +150,13 @@ mod tests {
         assert!(PublisherStatus::Active.is_active());
         assert!(!PublisherStatus::Disabled.is_active());
         assert!(PublisherStatus::from_db("unknown").is_err());
+    }
+
+    #[test]
+    fn namespace_permissions_match_membership_roles() {
+        assert!(NamespacePermission::Publish.is_granted_by("owner"));
+        assert!(NamespacePermission::Publish.is_granted_by("publisher"));
+        assert!(NamespacePermission::ManageMembers.is_granted_by("owner"));
+        assert!(!NamespacePermission::ManageMembers.is_granted_by("publisher"));
     }
 }
