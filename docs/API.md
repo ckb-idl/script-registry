@@ -84,9 +84,16 @@ publishers may publish but cannot manage membership.
 | `POST /namespaces/{namespace}/packages` | Owner or publisher | Creates a package coordinate. |
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
 | `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release, deployments, and optional attachments. |
+| `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
+| `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
 
 All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
+
+Artifact content responses use the stored media type, an ETag equal to the
+digest, and `Content-Disposition: attachment`. The server verifies database
+metadata, byte length, and digest before returning content; missing artifacts
+return `404`, while unavailable or corrupt storage returns `503`.
 
 ### Rate and resource limits
 

@@ -36,6 +36,10 @@ and the generated OpenAPI JSON at `http://localhost:3000/openapi.json`. See
 [API reference and local authentication testing](docs/API.md) for GitHub OAuth
 setup and a Swagger-based session test.
 
+The [M1 completion evidence](docs/M1_COMPLETION.md) records the end-to-end
+publication/retrieval fixture, validation commands, and the M2 verification
+boundary.
+
 ## Local object storage
 
 The Rust `object_store` crate uses `LocalFileSystem` directly by default. The

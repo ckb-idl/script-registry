@@ -334,6 +334,14 @@ impl ArtifactService {
         Ok(RetrievedArtifact { record, bytes })
     }
 
+    /// Retrieves immutable metadata without reading object bytes.
+    pub async fn metadata(
+        &self,
+        sha256: [u8; 32],
+    ) -> Result<Option<ArtifactRecord>, ArtifactError> {
+        self.find_by_digest(sha256).await
+    }
+
     async fn find_by_digest(
         &self,
         sha256: [u8; 32],
