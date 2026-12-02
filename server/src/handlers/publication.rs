@@ -12,7 +12,8 @@ use crate::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactRecord, ArtifactService,
     },
     auth::{
-        AuthenticatedPublisher, NamespacePermission, authorization::require_namespace_permission,
+        AuthenticatedPublisher, NamespacePermission,
+        authorization::{require_namespace_permission, require_namespace_permission_locked},
     },
     error::{AppError, HttpResult},
     publication::{
@@ -254,18 +255,18 @@ pub async fn create_package(
     Json(request): Json<CreatePackageRequest>,
 ) -> HttpResult<(StatusCode, Json<PackageResponse>)> {
     let namespace = load_namespace(&state, &namespace_name).await?;
-    require_namespace_permission(
-        &state.db,
-        publisher.publisher_id,
-        namespace.id,
-        NamespacePermission::Publish,
-    )
-    .await?;
     let name = normalized_identifier("name", &request.name)?;
     let title = required_text("title", request.title, 128)?;
     let summary = optional_text("summary", request.summary, 280)?;
     let description = optional_text("description", request.description, 4096)?;
     let mut transaction = state.db.begin().await.map_err(AppError::from)?;
+    require_namespace_permission_locked(
+        &mut transaction,
+        publisher.publisher_id,
+        namespace.id,
+        NamespacePermission::Publish,
+    )
+    .await?;
     let row = sqlx::query_as::<_, PackageRow>(
         "INSERT INTO packages (namespace_id, normalized_name, title, summary, description) VALUES ($1, $2, $3, $4, $5) \
          RETURNING id, normalized_name, title, summary, description",
@@ -313,13 +314,6 @@ pub async fn upload_artifact(
     body: Bytes,
 ) -> HttpResult<(StatusCode, Json<ArtifactResponse>)> {
     let namespace = load_namespace(&state, &namespace_name).await?;
-    require_namespace_permission(
-        &state.db,
-        publisher.publisher_id,
-        namespace.id,
-        NamespacePermission::Publish,
-    )
-    .await?;
     let kind = parse_artifact_kind(header(&headers, "x-artifact-kind")?)?;
     let media_type = header(&headers, "content-type")?.to_string();
     let expected_sha256 = headers
@@ -332,20 +326,30 @@ pub async fn upload_artifact(
         .transpose()?
         .map(|value| sha256_bytes("x-artifact-sha256", value))
         .transpose()?;
+    let mut transaction = state.db.begin().await.map_err(AppError::from)?;
+    require_namespace_permission_locked(
+        &mut transaction,
+        publisher.publisher_id,
+        namespace.id,
+        NamespacePermission::Publish,
+    )
+    .await?;
     let record = ArtifactService::new(
         state.storage.clone(),
         state.db.clone(),
         ArtifactLimits::default(),
     )
-    .persist(ArtifactInput {
-        kind,
-        media_type,
-        expected_sha256,
-        bytes: body.to_vec(),
-    })
+    .persist_in_transaction(
+        ArtifactInput {
+            kind,
+            media_type,
+            expected_sha256,
+            bytes: body.to_vec(),
+        },
+        &mut transaction,
+    )
     .await
     .map_err(artifact_error)?;
-    let mut transaction = state.db.begin().await.map_err(AppError::from)?;
     record_audit(
         &mut transaction,
         publisher.publisher_id,
@@ -374,13 +378,6 @@ pub async fn publish_release(
     Json(request): Json<PublishReleaseRequest>,
 ) -> HttpResult<(StatusCode, Json<ReleaseResponse>)> {
     let namespace = load_namespace(&state, &namespace_name).await?;
-    require_namespace_permission(
-        &state.db,
-        publisher.publisher_id,
-        namespace.id,
-        NamespacePermission::Publish,
-    )
-    .await?;
     let package_name = normalized_identifier("package", &package_name)?;
     let package_id: Uuid = sqlx::query_scalar("SELECT id FROM packages WHERE namespace_id = $1 AND normalized_name = $2 AND archived_at IS NULL")
         .bind(namespace.id).bind(&package_name).fetch_optional(&state.db).await.map_err(AppError::from)?
@@ -399,6 +396,13 @@ pub async fn publish_release(
         ));
     }
     let mut transaction = state.db.begin().await.map_err(AppError::from)?;
+    require_namespace_permission_locked(
+        &mut transaction,
+        publisher.publisher_id,
+        namespace.id,
+        NamespacePermission::Publish,
+    )
+    .await?;
     let release_id: Uuid = sqlx::query_scalar("INSERT INTO releases (package_id, published_by_publisher_id, normalized_version, summary, release_notes, metadata) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
         .bind(package_id).bind(publisher.publisher_id).bind(&version).bind(&summary).bind(&release_notes).bind(&request.metadata).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
     for deployment in &request.deployments {

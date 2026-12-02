@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ckb_idl_cli::{idl::ValidatedIdl, manifest::BindingManifest};
 use object_store::ObjectStore;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use thiserror::Error;
 
 use crate::storage::{ArtifactStorageError, artifact_path, get_exact, put_if_absent};
@@ -240,6 +240,51 @@ impl ArtifactService {
                 Ok(record)
             }
         }
+    }
+
+    /// Persists metadata in the caller's transaction so a publication audit
+    /// event can commit with the artifact row. Storage remains intentionally
+    /// outside the database transaction; a rollback may leave an unreferenced
+    /// content-addressed object for reconciliation.
+    pub async fn persist_in_transaction(
+        &self,
+        input: ArtifactInput,
+        transaction: &mut Transaction<'_, Postgres>,
+    ) -> Result<ArtifactRecord, ArtifactError> {
+        let validated = validate(input, self.limits)?;
+        let storage_key = artifact_path(&validated.sha256).to_string();
+        let row = sqlx::query_as::<_, ArtifactRow>(
+            "SELECT sha256, byte_length, media_type, storage_key, kind::text AS kind, canonicalization::text AS canonicalization FROM artifacts WHERE sha256 = $1",
+        ).bind(validated.sha256.to_vec()).fetch_optional(&mut **transaction).await.map_err(|e| ArtifactError::Database(e.to_string()))?;
+        if let Some(row) = row {
+            let record = ArtifactRecord::try_from(row)?;
+            self.ensure_metadata_matches(&record, &validated, &storage_key)?;
+            self.ensure_stored_bytes(&record, &validated.bytes).await?;
+            return Ok(record);
+        }
+        put_if_absent(
+            self.storage.as_ref(),
+            &validated.sha256,
+            validated.bytes.clone(),
+        )
+        .await?;
+        self.ensure_stored_bytes_at_digest(validated.sha256, &validated.bytes)
+            .await?;
+        let length = i64::try_from(validated.byte_length).expect("configured limits fit BIGINT");
+        let row = sqlx::query_as::<_, ArtifactRow>(
+            "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, $2, $3, $4, $5::artifact_kind, $6::artifact_canonicalization) ON CONFLICT (sha256) DO NOTHING RETURNING sha256, byte_length, media_type, storage_key, kind::text AS kind, canonicalization::text AS canonicalization",
+        ).bind(validated.sha256.to_vec()).bind(length).bind(&validated.media_type).bind(&storage_key).bind(validated.kind.as_db()).bind(validated.canonicalization.as_db()).fetch_optional(&mut **transaction).await.map_err(|e| ArtifactError::Database(e.to_string()))?;
+        let record = match row {
+            Some(row) => ArtifactRecord::try_from(row)?,
+            None => {
+                let row = sqlx::query_as::<_, ArtifactRow>(
+                    "SELECT sha256, byte_length, media_type, storage_key, kind::text AS kind, canonicalization::text AS canonicalization FROM artifacts WHERE sha256 = $1",
+                ).bind(validated.sha256.to_vec()).fetch_one(&mut **transaction).await.map_err(|e| ArtifactError::Database(e.to_string()))?;
+                ArtifactRecord::try_from(row)?
+            }
+        };
+        self.ensure_metadata_matches(&record, &validated, &storage_key)?;
+        Ok(record)
     }
 
     /// Retrieves exact stored bytes only when database metadata and content
