@@ -67,16 +67,34 @@ impl GitHubOAuthClient {
             ));
         }
 
-        let token = response.json::<GitHubToken>().await.map_err(|_| {
+        let token = response.json::<GitHubTokenResponse>().await.map_err(|_| {
             AppError::UpstreamInvalidResponse("GitHub OAuth token response".to_string())
         })?;
+        let access_token = match token.access_token {
+            Some(access_token) => access_token,
+            None if token.error.as_deref() == Some("bad_verification_code") => {
+                return Err(AppError::Unauthorized(
+                    "GitHub OAuth authorization could not be completed".to_string(),
+                ));
+            }
+            None if token.error.is_some() => {
+                return Err(AppError::Unauthorized(
+                    "GitHub OAuth authorization could not be completed".to_string(),
+                ));
+            }
+            None => {
+                return Err(AppError::UpstreamInvalidResponse(
+                    "GitHub OAuth token response".to_string(),
+                ));
+            }
+        };
 
         let response = self
             .http
             .get(GITHUB_USER_URL)
             .header(ACCEPT, "application/vnd.github+json")
             .header(USER_AGENT, GITHUB_USER_AGENT)
-            .bearer_auth(&token.access_token)
+            .bearer_auth(&access_token)
             .send()
             .await
             .map_err(|_| AppError::ServiceUnavailable("GitHub is unavailable".to_string()))?;
@@ -175,8 +193,9 @@ pub async fn upsert_github_publisher(
 }
 
 #[derive(Deserialize)]
-struct GitHubToken {
-    access_token: String,
+struct GitHubTokenResponse {
+    access_token: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,7 +224,7 @@ fn auth_error(error: AuthIdentityError) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use super::GitHubUser;
+    use super::{GitHubTokenResponse, GitHubUser};
 
     #[test]
     fn github_user_uses_numeric_id_as_provider_subject() {
@@ -219,5 +238,18 @@ mod tests {
 
         assert_eq!(identity.provider_subject, "42");
         assert_eq!(identity.login, "octocat");
+    }
+
+    #[test]
+    fn oauth_error_payload_is_distinct_from_a_malformed_token_payload() {
+        let bad_code: GitHubTokenResponse =
+            serde_json::from_str(r#"{"error":"bad_verification_code"}"#)
+                .expect("parse OAuth error");
+        assert_eq!(bad_code.error.as_deref(), Some("bad_verification_code"));
+        assert!(bad_code.access_token.is_none());
+
+        let valid: GitHubTokenResponse =
+            serde_json::from_str(r#"{"access_token":"token"}"#).expect("parse OAuth token");
+        assert_eq!(valid.access_token.as_deref(), Some("token"));
     }
 }

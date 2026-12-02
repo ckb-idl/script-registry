@@ -49,10 +49,11 @@ in the root `.local/` directory. `.env` and `.local/` are ignored by Git.
 Avoid launching from `server/` with the default path, which would create a second
 storage directory there.
 
-Objects persist across API restarts. This foundation does not yet expose artifact
-upload/download endpoints or enforce content-addressed release publication.
-Do not edit stored objects behind the application's back. The supported
-S3-compatible backend requires an HTTPS endpoint.
+Objects persist across API restarts. M1 exposes namespace-authorized artifact
+upload and immutable content-addressed release publication; public artifact
+download and registry-read endpoints arrive separately in issue #11. Do not
+edit stored objects behind the application's back. The supported S3-compatible
+backend requires an HTTPS endpoint.
 
 The planned artifact kinds, exact-byte identity rules, media types, and M1
 operational limits are defined in [Artifact Storage Policy](docs/ARTIFACT_STORAGE.md).

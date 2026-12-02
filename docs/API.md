@@ -8,9 +8,9 @@ The registry publishes its generic API contract in two forms:
 - OpenAPI JSON: `http://localhost:3000/openapi.json`
 
 Swagger is generated from the Axum handlers. The OpenAPI JSON is the stable
-machine-readable reference for clients and tooling. It currently covers health
-and authentication endpoints; namespace and release publication endpoints are
-added with issue #10.
+machine-readable reference for clients and tooling. It covers health,
+authentication, namespace/package management, artifact upload, and immutable
+release publication. Public registry-read APIs arrive separately in issue #11.
 
 ## Local GitHub OAuth setup
 
@@ -30,6 +30,14 @@ added with issue #10.
    ```sh
    docker compose up -d --wait
    cargo run --manifest-path server/Cargo.toml --locked
+   ```
+
+   If host port `5432` is already occupied, choose an unused Compose port and
+   make the server match it:
+
+   ```sh
+   POSTGRES_PORT=5433 docker compose up -d --wait
+   # Set DATABASE_PORT=5433 in .env before starting Cargo.
    ```
 
 The local callback, Swagger UI, and API must use the same browser origin:
@@ -62,6 +70,133 @@ Useful negative checks:
 ## Authentication boundary
 
 Public endpoints include health, OpenAPI, Swagger, and OAuth initiation and
-callback. `GET /auth/me` requires the browser session. Future namespace,
-package, artifact, and release mutation endpoints will require the same session
-and namespace authorization checks.
+callback. `GET /auth/me` and every publication mutation require the browser
+session. Namespace owners may publish and manage membership; namespace
+publishers may publish but cannot manage membership.
+
+## M1 publication API
+
+| Endpoint | Required role | Result |
+| --- | --- | --- |
+| `POST /namespaces` | Authenticated publisher | Creates a namespace and makes the caller its owner. |
+| `POST /namespaces/{namespace}/members` | Owner | Grants publisher membership. |
+| `DELETE /namespaces/{namespace}/members/{publisher_id}` | Owner | Revokes publisher membership; owners cannot be revoked through this route. |
+| `POST /namespaces/{namespace}/packages` | Owner or publisher | Creates a package coordinate. |
+| `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
+| `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release, deployments, and optional attachments. |
+
+All request and response schemas are available directly in Swagger. A mutation
+requires the same browser session established in the authentication walkthrough.
+
+### Rate and resource limits
+
+Limits are enforced per client in one-minute Redis windows. Initial M1 limits
+are intentionally conservative:
+
+| Category | Limit per minute |
+| --- | ---: |
+| OAuth and session routes | 20 |
+| Namespace/package/release mutations | 30 |
+| Artifact uploads | 10 |
+| Other non-health routes | 100 |
+
+Artifact uploads also have the route-level whole-request limit and the
+kind-specific limits defined in the [Artifact Storage Policy](ARTIFACT_STORAGE.md).
+A rate-limited request receives `429` and a retry-after value.
+
+### Local demonstration
+
+Repeat authentication-test steps 1–5 above, then stop before the logout request.
+Keep Swagger open in that same browser; it will include the HttpOnly session
+cookie automatically for the publication requests below.
+
+1. Register a local-only network declaration. M1 records a publisher's
+   declaration; this does not verify a real CKB network or deployment.
+
+   ```sh
+   docker compose exec postgres psql -U registry -d script_registry -c \
+     "INSERT INTO networks (slug, display_name, genesis_hash)
+      VALUES ('demo_net', 'Local demonstration network', decode(repeat('00', 32), 'hex'))"
+   ```
+
+2. In Swagger, execute `POST /namespaces` with:
+
+   ```json
+   {
+     "name": "demo_registry",
+     "title": "Demo Registry Namespace",
+     "description": "Local M1 publication walkthrough"
+   }
+   ```
+
+   Expect `201`. The authenticated caller is now the namespace owner.
+
+3. Execute `POST /namespaces/demo_registry/packages` with:
+
+   ```json
+   {
+     "name": "demo_lock",
+     "title": "Demo Lock",
+     "summary": "A local publication example"
+   }
+   ```
+
+   Expect `201`.
+
+4. Execute `POST /namespaces/demo_registry/artifacts`.
+
+   Set `Content-Type: application/octet-stream`, set `X-Artifact-Kind: other`,
+   and submit a small raw body such as `local publication artifact`. The
+   `X-Artifact-SHA256` header is optional for this demonstration. Copy the
+   returned `sha256` value; it is the exact digest to attach to the release.
+
+   Artifact kind/media-type pairs and fixed M1 byte limits are defined in the
+   [Artifact Storage Policy](ARTIFACT_STORAGE.md).
+
+5. Execute `POST /namespaces/demo_registry/packages/demo_lock/releases`,
+   replacing `<artifact-sha256>` with the response from the previous step:
+
+   ```json
+   {
+     "version": "1.0.0",
+     "summary": "First local release",
+     "metadata": {},
+     "deployments": [
+       {
+         "network": "demo_net",
+         "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+         "output_index": 0,
+         "hash_type": "data",
+         "code_hash": "0x2222222222222222222222222222222222222222222222222222222222222222"
+       }
+     ],
+     "artifacts": [
+       {
+         "sha256": "<artifact-sha256>",
+         "role": "other",
+         "filename": "demo.bin"
+       }
+     ]
+   }
+   ```
+
+   Expect `201`. This is deliberately a valid release without an IDL.
+
+6. Execute the same release request again. Expect `409`: a package/version is
+   unique and published releases are immutable.
+
+### Publication constraints and M1 boundary
+
+- Namespace and package names must match `^[a-z][a-z0-9_]{0,63}$`.
+- Release versions use semantic versioning.
+- Deployment hashes and artifact digests are `0x`-prefixed, exact 32-byte hex
+  values. Artifact digests specifically use SHA-256; deployment hashes are
+  publisher declarations and are not independently verified in M1.
+- A release must include at least one deployment declaration. Artifact
+  attachments are optional; an IDL and binding manifest are optional too.
+- `idl` and `binding_manifest` attachments must reference the matching,
+  RFC 8785-canonicalized stored artifact. The database enforces this.
+- M1 stores deployment declarations. It does not verify transaction inclusion,
+  code identity, liveness, or an IDL binding; those are M2 responsibilities.
+- No public read endpoint exists yet. Use the write responses and database test
+  suite for local demonstration until issue #11 adds registry reads.
