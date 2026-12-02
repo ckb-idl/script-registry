@@ -9,8 +9,9 @@ The registry publishes its generic API contract in two forms:
 
 Swagger is generated from the Axum handlers. The OpenAPI JSON is the stable
 machine-readable reference for clients and tooling. It covers health,
-authentication, namespace/package management, artifact upload, and immutable
-release publication. Public registry-read APIs arrive separately in issue #11.
+authentication, publication, public namespace/package/release resolution, and
+artifact retrieval. Public read routes are available at the documented
+`GET /namespaces`, package, release, and artifact paths in Swagger.
 
 ## Local GitHub OAuth setup
 
@@ -84,9 +85,16 @@ publishers may publish but cannot manage membership.
 | `POST /namespaces/{namespace}/packages` | Owner or publisher | Creates a package coordinate. |
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
 | `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release, deployments, and optional attachments. |
+| `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
+| `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
 
 All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
+
+Artifact content responses use the stored media type, an ETag equal to the
+digest, and `Content-Disposition: attachment`. The server verifies database
+metadata, byte length, and digest before returning content; missing artifacts
+return `404`, while unavailable or corrupt storage returns `503`.
 
 ### Rate and resource limits
 
@@ -198,5 +206,6 @@ cookie automatically for the publication requests below.
   RFC 8785-canonicalized stored artifact. The database enforces this.
 - M1 stores deployment declarations. It does not verify transaction inclusion,
   code identity, liveness, or an IDL binding; those are M2 responsibilities.
-- No public read endpoint exists yet. Use the write responses and database test
-  suite for local demonstration until issue #11 adds registry reads.
+- Public namespace, package, release, artifact metadata, and exact-content
+  retrieval endpoints are available without authentication. Their pagination
+  and response schemas are documented in Swagger.

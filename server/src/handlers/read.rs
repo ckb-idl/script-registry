@@ -1,0 +1,378 @@
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+};
+use serde::Serialize;
+use sqlx::FromRow;
+use uuid::Uuid;
+
+use crate::{
+    error::{AppError, HttpResult},
+    read::{
+        Cursor, DeploymentVerificationResponse, PageMetadata, PageQuery, PageRequest,
+        m1_pending_verification,
+    },
+    state::AppState,
+};
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicNamespace {
+    pub id: Uuid,
+    pub name: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicPackage {
+    pub id: Uuid,
+    pub namespace: String,
+    pub name: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub description: Option<String>,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicRelease {
+    pub id: Uuid,
+    pub version: String,
+    pub summary: Option<String>,
+    pub idl_sha256: Option<String>,
+    pub binding_manifest_sha256: Option<String>,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicArtifactAttachment {
+    pub sha256: String,
+    pub role: String,
+    pub filename: String,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicDeployment {
+    pub id: Uuid,
+    pub network: String,
+    pub transaction_hash: String,
+    pub output_index: i64,
+    pub hash_type: String,
+    pub code_hash: String,
+    pub verification: DeploymentVerificationResponse,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PublicReleaseDetail {
+    pub id: Uuid,
+    pub namespace: String,
+    pub package: String,
+    pub version: String,
+    pub summary: Option<String>,
+    pub release_notes: Option<String>,
+    pub metadata: serde_json::Value,
+    pub idl_sha256: Option<String>,
+    pub binding_manifest_sha256: Option<String>,
+    pub artifacts: Vec<PublicArtifactAttachment>,
+    pub deployments: Vec<PublicDeployment>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct NamespacePage {
+    pub items: Vec<PublicNamespace>,
+    pub page: PageMetadata,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PackagePage {
+    pub items: Vec<PublicPackage>,
+    pub page: PageMetadata,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ReleasePage {
+    pub items: Vec<PublicRelease>,
+    pub page: PageMetadata,
+}
+
+#[utoipa::path(get, path="/namespaces", params(PageQuery), responses((status=200, body=NamespacePage), (status=400)))]
+pub async fn list_namespaces(
+    State(state): State<AppState>,
+    Query(query): Query<PageQuery>,
+) -> HttpResult<Json<NamespacePage>> {
+    let request = PageRequest::try_from(query)?;
+    let cursor = request.cursor.as_ref();
+    let rows = sqlx::query_as::<_, NamespaceRow>("SELECT id, normalized_name, title, description FROM namespaces WHERE ($1::text IS NULL OR (normalized_name, id) > ($1, $2)) ORDER BY normalized_name, id LIMIT $3")
+        .bind(cursor.map(|c| c.sort_key.as_str())).bind(cursor.map(|c| c.id)).bind(i64::from(request.limit) + 1).fetch_all(&state.db).await.map_err(AppError::from)?;
+    Ok(Json(namespace_page(rows, request.limit)))
+}
+
+#[utoipa::path(get, path="/namespaces/{namespace}", params(("namespace"=String, Path)), responses((status=200, body=PublicNamespace), (status=404)))]
+pub async fn get_namespace(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> HttpResult<Json<PublicNamespace>> {
+    let row = sqlx::query_as::<_, NamespaceRow>(
+        "SELECT id, normalized_name, title, description FROM namespaces WHERE normalized_name=$1",
+    )
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(|| AppError::NotFound("namespace was not found".to_string()))?;
+    Ok(Json(row.into()))
+}
+
+#[utoipa::path(get, path="/namespaces/{namespace}/packages", params(("namespace"=String, Path), PageQuery), responses((status=200, body=PackagePage), (status=400), (status=404)))]
+pub async fn list_packages(
+    State(state): State<AppState>,
+    Path(namespace): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> HttpResult<Json<PackagePage>> {
+    let request = PageRequest::try_from(query)?;
+    let ns = namespace_id(&state, &namespace).await?;
+    let cursor = request.cursor.as_ref();
+    let rows=sqlx::query_as::<_,PackageRow>("SELECT packages.id, namespaces.normalized_name AS namespace, packages.normalized_name, packages.title, packages.summary, packages.description FROM packages INNER JOIN namespaces ON namespaces.id=packages.namespace_id WHERE packages.namespace_id=$1 AND ($2::text IS NULL OR (packages.normalized_name, packages.id)>($2,$3)) ORDER BY packages.normalized_name, packages.id LIMIT $4")
+        .bind(ns).bind(cursor.map(|c|c.sort_key.as_str())).bind(cursor.map(|c|c.id)).bind(i64::from(request.limit)+1).fetch_all(&state.db).await.map_err(AppError::from)?;
+    Ok(Json(package_page(rows, request.limit)))
+}
+
+#[utoipa::path(get, path="/namespaces/{namespace}/packages/{package}", params(("namespace"=String, Path),("package"=String, Path)), responses((status=200, body=PublicPackage),(status=404)))]
+pub async fn get_package(
+    State(state): State<AppState>,
+    Path((namespace, package)): Path<(String, String)>,
+) -> HttpResult<Json<PublicPackage>> {
+    Ok(Json(
+        package_row(&state, &namespace, &package).await?.into(),
+    ))
+}
+
+#[utoipa::path(get, path="/namespaces/{namespace}/packages/{package}/releases", params(("namespace"=String, Path),("package"=String, Path),PageQuery), responses((status=200, body=ReleasePage),(status=400),(status=404)))]
+pub async fn list_releases(
+    State(state): State<AppState>,
+    Path((namespace, package)): Path<(String, String)>,
+    Query(query): Query<PageQuery>,
+) -> HttpResult<Json<ReleasePage>> {
+    let request = PageRequest::try_from(query)?;
+    let pkg = package_row(&state, &namespace, &package).await?;
+    let cursor = request.cursor.as_ref();
+    let rows=sqlx::query_as::<_,ReleaseRow>("SELECT id, normalized_version, summary FROM releases WHERE package_id=$1 AND ($2::text IS NULL OR (normalized_version,id)>($2,$3)) ORDER BY normalized_version,id LIMIT $4").bind(pkg.id).bind(cursor.map(|c|c.sort_key.as_str())).bind(cursor.map(|c|c.id)).bind(i64::from(request.limit)+1).fetch_all(&state.db).await.map_err(AppError::from)?;
+    Ok(Json(release_page(&state, rows, request.limit).await?))
+}
+
+#[utoipa::path(get, path="/namespaces/{namespace}/packages/{package}/releases/{version}", params(("namespace"=String, Path),("package"=String, Path),("version"=String, Path)), responses((status=200, body=PublicReleaseDetail),(status=404)))]
+pub async fn get_release_by_version(
+    State(state): State<AppState>,
+    Path((namespace, package, version)): Path<(String, String, String)>,
+) -> HttpResult<Json<PublicReleaseDetail>> {
+    let pkg = package_row(&state, &namespace, &package).await?;
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM releases WHERE package_id=$1 AND normalized_version=$2")
+            .bind(pkg.id)
+            .bind(version)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(AppError::from)?
+            .ok_or_else(|| AppError::NotFound("release was not found".to_string()))?;
+    Ok(Json(release_detail(&state, id).await?))
+}
+
+#[utoipa::path(get, path="/releases/{release_id}", params(("release_id"=Uuid, Path)), responses((status=200, body=PublicReleaseDetail),(status=404)))]
+pub async fn get_release(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> HttpResult<Json<PublicReleaseDetail>> {
+    Ok(Json(release_detail(&state, id).await?))
+}
+
+async fn namespace_id(state: &AppState, name: &str) -> HttpResult<Uuid> {
+    sqlx::query_scalar("SELECT id FROM namespaces WHERE normalized_name=$1")
+        .bind(name)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| AppError::NotFound("namespace was not found".to_string()))
+}
+async fn package_row(state: &AppState, ns: &str, name: &str) -> HttpResult<PackageRow> {
+    sqlx::query_as("SELECT packages.id, namespaces.normalized_name AS namespace, packages.normalized_name, packages.title, packages.summary, packages.description FROM packages INNER JOIN namespaces ON namespaces.id=packages.namespace_id WHERE namespaces.normalized_name=$1 AND packages.normalized_name=$2").bind(ns).bind(name).fetch_optional(&state.db).await.map_err(AppError::from)?.ok_or_else(||AppError::NotFound("package was not found".to_string()))
+}
+async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseDetail> {
+    let row=sqlx::query_as::<_,ReleaseDetailRow>("SELECT releases.id, namespaces.normalized_name AS namespace, packages.normalized_name AS package, releases.normalized_version, releases.summary, releases.release_notes, releases.metadata FROM releases INNER JOIN packages ON packages.id=releases.package_id INNER JOIN namespaces ON namespaces.id=packages.namespace_id WHERE releases.id=$1").bind(id).fetch_optional(&state.db).await.map_err(AppError::from)?.ok_or_else(||AppError::NotFound("release was not found".to_string()))?;
+    let artifacts=sqlx::query_as::<_,AttachmentRow>("SELECT artifact_sha256, role::text AS role, filename FROM release_artifacts WHERE release_id=$1 ORDER BY created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
+    let has_idl = artifacts.iter().any(|a| a.role == "idl");
+    let idl = artifacts
+        .iter()
+        .find(|a| a.role == "idl")
+        .map(|a| hex_digest(&a.artifact_sha256));
+    let manifest = artifacts
+        .iter()
+        .find(|a| a.role == "binding_manifest")
+        .map(|a| hex_digest(&a.artifact_sha256));
+    let deployments=sqlx::query_as::<_,DeploymentRow>("SELECT deployment_references.id, networks.slug AS network, transaction_hash, output_index, declared_hash_type::text AS hash_type, declared_code_hash AS code_hash FROM deployment_references INNER JOIN networks ON networks.id=deployment_references.network_id WHERE release_id=$1 ORDER BY deployment_references.created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
+    Ok(PublicReleaseDetail {
+        id: row.id,
+        namespace: row.namespace,
+        package: row.package,
+        version: row.normalized_version,
+        summary: row.summary,
+        release_notes: row.release_notes,
+        metadata: row.metadata,
+        idl_sha256: idl,
+        binding_manifest_sha256: manifest,
+        artifacts: artifacts
+            .into_iter()
+            .map(|a| PublicArtifactAttachment {
+                sha256: hex_digest(&a.artifact_sha256),
+                role: a.role,
+                filename: a.filename,
+            })
+            .collect(),
+        deployments: deployments
+            .into_iter()
+            .map(|d| PublicDeployment {
+                id: d.id,
+                network: d.network,
+                transaction_hash: hex_digest(&d.transaction_hash),
+                output_index: d.output_index,
+                hash_type: d.hash_type,
+                code_hash: hex_digest(&d.code_hash),
+                verification: m1_pending_verification(has_idl),
+            })
+            .collect(),
+    })
+}
+fn namespace_page(mut rows: Vec<NamespaceRow>, limit: u16) -> NamespacePage {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
+        Cursor {
+            sort_key: r.normalized_name.clone(),
+            id: r.id,
+        }
+        .encode()
+    });
+    NamespacePage {
+        items: rows.into_iter().map(Into::into).collect(),
+        page: PageMetadata {
+            limit,
+            next_cursor: next,
+        },
+    }
+}
+fn package_page(mut rows: Vec<PackageRow>, limit: u16) -> PackagePage {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
+        Cursor {
+            sort_key: r.normalized_name.clone(),
+            id: r.id,
+        }
+        .encode()
+    });
+    PackagePage {
+        items: rows.into_iter().map(Into::into).collect(),
+        page: PageMetadata {
+            limit,
+            next_cursor: next,
+        },
+    }
+}
+async fn release_page(
+    state: &AppState,
+    mut rows: Vec<ReleaseRow>,
+    limit: u16,
+) -> HttpResult<ReleasePage> {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
+        Cursor {
+            sort_key: r.normalized_version.clone(),
+            id: r.id,
+        }
+        .encode()
+    });
+    let mut items = Vec::new();
+    for r in rows {
+        let d = release_detail(state, r.id).await?;
+        items.push(PublicRelease {
+            id: r.id,
+            version: r.normalized_version,
+            summary: r.summary,
+            idl_sha256: d.idl_sha256,
+            binding_manifest_sha256: d.binding_manifest_sha256,
+        });
+    }
+    Ok(ReleasePage {
+        items,
+        page: PageMetadata {
+            limit,
+            next_cursor: next,
+        },
+    })
+}
+fn hex_digest(v: &[u8]) -> String {
+    format!("0x{}", hex::encode(v))
+}
+#[derive(FromRow)]
+struct NamespaceRow {
+    id: Uuid,
+    normalized_name: String,
+    title: String,
+    description: Option<String>,
+}
+impl From<NamespaceRow> for PublicNamespace {
+    fn from(r: NamespaceRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.normalized_name,
+            title: r.title,
+            description: r.description,
+        }
+    }
+}
+#[derive(FromRow)]
+struct PackageRow {
+    id: Uuid,
+    namespace: String,
+    normalized_name: String,
+    title: String,
+    summary: Option<String>,
+    description: Option<String>,
+}
+impl From<PackageRow> for PublicPackage {
+    fn from(r: PackageRow) -> Self {
+        Self {
+            id: r.id,
+            namespace: r.namespace,
+            name: r.normalized_name,
+            title: r.title,
+            summary: r.summary,
+            description: r.description,
+        }
+    }
+}
+#[derive(FromRow)]
+struct ReleaseRow {
+    id: Uuid,
+    normalized_version: String,
+    summary: Option<String>,
+}
+#[derive(FromRow)]
+struct ReleaseDetailRow {
+    id: Uuid,
+    namespace: String,
+    package: String,
+    normalized_version: String,
+    summary: Option<String>,
+    release_notes: Option<String>,
+    metadata: serde_json::Value,
+}
+#[derive(FromRow)]
+struct AttachmentRow {
+    artifact_sha256: Vec<u8>,
+    role: String,
+    filename: String,
+}
+#[derive(FromRow)]
+struct DeploymentRow {
+    id: Uuid,
+    network: String,
+    transaction_hash: Vec<u8>,
+    output_index: i64,
+    hash_type: String,
+    code_hash: Vec<u8>,
+}

@@ -1,8 +1,8 @@
 use axum::{http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
-pub(crate) struct JsonError {
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct JsonError {
     pub message: String,
     pub status: String,
 }

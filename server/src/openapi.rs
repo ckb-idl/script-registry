@@ -4,6 +4,7 @@ use utoipa::{
 };
 
 use crate::handlers::{
+    artifacts::PublicArtifactResponse,
     auth::{AuthenticatedPublisherResponse, GitHubAuthorizationResponse},
     health::{HealthResponse, ReadyResponse},
     publication::{
@@ -11,6 +12,14 @@ use crate::handlers::{
         GrantPublisherRequest, MembershipResponse, NamespaceResponse, PackageResponse,
         PublishReleaseRequest, ReleaseArtifactInput, ReleaseResponse,
     },
+    read::{
+        NamespacePage, PackagePage, PublicArtifactAttachment, PublicDeployment, PublicNamespace,
+        PublicPackage, PublicRelease, PublicReleaseDetail, ReleasePage,
+    },
+};
+use crate::{
+    error::JsonError,
+    read::{DeploymentVerificationResponse, PageMetadata, VerificationState},
 };
 
 struct CookieAuthAddon;
@@ -37,6 +46,8 @@ impl Modify for CookieAuthAddon {
     ),
     modifiers(&CookieAuthAddon),
     paths(
+        crate::handlers::artifacts::get_artifact,
+        crate::handlers::artifacts::get_artifact_content,
         crate::handlers::auth::complete_github_login,
         crate::handlers::auth::current_publisher,
         crate::handlers::auth::logout,
@@ -49,10 +60,18 @@ impl Modify for CookieAuthAddon {
         crate::handlers::publication::revoke_publisher,
         crate::handlers::publication::upload_artifact,
         crate::handlers::publication::publish_release,
+        crate::handlers::read::list_namespaces,
+        crate::handlers::read::get_namespace,
+        crate::handlers::read::list_packages,
+        crate::handlers::read::get_package,
+        crate::handlers::read::list_releases,
+        crate::handlers::read::get_release_by_version,
+        crate::handlers::read::get_release,
     ),
     components(
         schemas(
             AuthenticatedPublisherResponse,
+            PublicArtifactResponse,
             ArtifactResponse,
             CreateNamespaceRequest,
             CreatePackageRequest,
@@ -67,6 +86,19 @@ impl Modify for CookieAuthAddon {
             ReadyResponse,
             ReleaseArtifactInput,
             ReleaseResponse,
+            NamespacePage,
+            PackagePage,
+            ReleasePage,
+            PublicNamespace,
+            PublicPackage,
+            PublicRelease,
+            PublicReleaseDetail,
+            PublicArtifactAttachment,
+            PublicDeployment,
+            JsonError,
+            PageMetadata,
+            DeploymentVerificationResponse,
+            VerificationState,
         )
     ),
 )]

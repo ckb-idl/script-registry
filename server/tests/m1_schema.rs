@@ -1,7 +1,7 @@
 use std::{env, fs, net::IpAddr, sync::Arc};
 
 use axum::{
-    body::Body,
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
@@ -457,6 +457,162 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve release request");
         assert_eq!(published_release.status(), StatusCode::CREATED);
+
+        let public_release = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.0")
+                    .body(Body::empty())
+                    .expect("build public release request"),
+            )
+            .await
+            .expect("serve public release request");
+        assert_eq!(public_release.status(), StatusCode::OK);
+        let public_release_body = to_bytes(public_release.into_body(), usize::MAX)
+            .await
+            .expect("read public release body");
+        let public_release: serde_json::Value =
+            serde_json::from_slice(&public_release_body).expect("decode public release");
+        assert!(public_release["idl_sha256"].is_null());
+        assert_eq!(
+            public_release["deployments"][0]["verification"]["idl_binding"],
+            "not_applicable"
+        );
+
+        let public_artifact = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/artifacts/{uploaded_sha256}"))
+                    .body(Body::empty())
+                    .expect("build public artifact request"),
+            )
+            .await
+            .expect("serve public artifact request");
+        assert_eq!(public_artifact.status(), StatusCode::OK);
+
+        let public_content = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/artifacts/{uploaded_sha256}/content"))
+                    .body(Body::empty())
+                    .expect("build public content request"),
+            )
+            .await
+            .expect("serve public content request");
+        assert_eq!(public_content.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(public_content.into_body(), usize::MAX)
+                .await
+                .expect("read public artifact content"),
+            uploaded_bytes.as_slice()
+        );
+
+        let canonical_idl = br#"{"idl_version":"0.1.0","interfaces":[{"encoding":{"id":"ckb-idl-linear-0.1.0"},"fields":[{"name":"preimage","required":true,"type":"bytes"}],"id":"lock_witness","kind":"witness_args.lock"}]}"#;
+        let idl_sha256 = format!("0x{}", hex::encode(Sha256::digest(canonical_idl)));
+        let idl_upload = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/artifacts")
+                    .header("content-type", "application/vnd.ckb-idl+json")
+                    .header("x-artifact-kind", "idl")
+                    .header("x-artifact-sha256", &idl_sha256)
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(canonical_idl.to_vec()))
+                    .expect("build IDL upload"),
+            )
+            .await
+            .expect("serve IDL upload");
+        assert_eq!(idl_upload.status(), StatusCode::CREATED);
+        let idl_release = json!({"version":"1.0.1","metadata":{},"deployments":[{"network":"ckb_testnet","transaction_hash":format!("0x{}", "44".repeat(32)),"output_index":0,"hash_type":"data","code_hash":format!("0x{}", "55".repeat(32))}],"artifacts":[{"sha256":idl_sha256,"role":"idl","filename":"idl.json"}]});
+        let idl_published = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(idl_release.to_string()))
+                    .expect("build IDL release"),
+            )
+            .await
+            .expect("serve IDL release");
+        assert_eq!(idl_published.status(), StatusCode::CREATED);
+        let idl_read = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.1")
+                    .body(Body::empty())
+                    .expect("build IDL read"),
+            )
+            .await
+            .expect("serve IDL read");
+        let idl_read: serde_json::Value = serde_json::from_slice(
+            &to_bytes(idl_read.into_body(), usize::MAX)
+                .await
+                .expect("read IDL release"),
+        )
+        .expect("decode IDL release");
+        assert_eq!(idl_read["idl_sha256"], idl_sha256);
+        assert_eq!(
+            idl_read["deployments"][0]["verification"]["idl_binding"],
+            "pending"
+        );
+
+        let first = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases?limit=1")
+                    .body(Body::empty())
+                    .expect("build first page"),
+            )
+            .await
+            .expect("serve first page");
+        let first: serde_json::Value = serde_json::from_slice(
+            &to_bytes(first.into_body(), usize::MAX)
+                .await
+                .expect("read first page"),
+        )
+        .expect("decode first page");
+        let cursor = first["page"]["next_cursor"].as_str().expect("next cursor");
+        let second = build_app(auth_state.clone()).expect("build app").oneshot(Request::builder().uri(format!("/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={cursor}")).body(Body::empty()).expect("build second page")).await.expect("serve second page");
+        let second: serde_json::Value = serde_json::from_slice(
+            &to_bytes(second.into_body(), usize::MAX)
+                .await
+                .expect("read second page"),
+        )
+        .expect("decode second page");
+        assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
+        assert!(second["page"]["next_cursor"].is_null());
+        let bad_limit = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces?limit=0")
+                    .body(Body::empty())
+                    .expect("build bad limit"),
+            )
+            .await
+            .expect("serve bad limit");
+        assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+        let bad_cursor = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces?cursor=invalid")
+                    .body(Body::empty())
+                    .expect("build bad cursor"),
+            )
+            .await
+            .expect("serve bad cursor");
+        assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
 
         let duplicate_release = build_app(auth_state.clone())
             .expect("build app")
