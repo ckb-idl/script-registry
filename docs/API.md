@@ -106,8 +106,9 @@ A rate-limited request receives `429` and a retry-after value.
 
 ### Local demonstration
 
-Complete the Swagger authentication test first. Keep Swagger open in that same
-browser; it will include the HttpOnly session cookie automatically.
+Repeat authentication-test steps 1–5 above, then stop before the logout request.
+Keep Swagger open in that same browser; it will include the HttpOnly session
+cookie automatically for the publication requests below.
 
 1. Register a local-only network declaration. M1 records a publisher's
    declaration; this does not verify a real CKB network or deployment.
