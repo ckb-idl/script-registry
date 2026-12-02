@@ -1,8 +1,9 @@
 # CKB Script Registry
 
-Testnet-first infrastructure for publishing, discovering, and independently
-verifying CKB script interfaces. The current M1 foundation exposes liveness and
-readiness endpoints and initializes PostgreSQL, Redis, and local object storage.
+Testnet-first infrastructure for publishing and discovering CKB script
+interfaces. M1 provides authenticated publication, public namespace/package/
+release resolution, exact artifact retrieval, and explicit pending verification
+states while independent CKB verification remains M2 work.
 
 ## Local development
 
@@ -54,10 +55,10 @@ Avoid launching from `server/` with the default path, which would create a secon
 storage directory there.
 
 Objects persist across API restarts. M1 exposes namespace-authorized artifact
-upload and immutable content-addressed release publication; public artifact
-download and registry-read endpoints arrive separately in issue #11. Do not
-edit stored objects behind the application's back. The supported S3-compatible
-backend requires an HTTPS endpoint.
+upload, immutable content-addressed release publication, and public artifact
+download/registry-read endpoints. Do not edit stored objects behind the
+application's back. The supported S3-compatible backend requires an HTTPS
+endpoint.
 
 The planned artifact kinds, exact-byte identity rules, media types, and M1
 operational limits are defined in [Artifact Storage Policy](docs/ARTIFACT_STORAGE.md).

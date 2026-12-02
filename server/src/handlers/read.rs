@@ -199,7 +199,7 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
         .iter()
         .find(|a| a.role == "binding_manifest")
         .map(|a| hex_digest(&a.artifact_sha256));
-    let deployments=sqlx::query_as::<_,DeploymentRow>("SELECT deployment_references.id, networks.slug AS network, transaction_hash, output_index, declared_hash_type::text AS hash_type, declared_code_hash FROM deployment_references INNER JOIN networks ON networks.id=deployment_references.network_id WHERE release_id=$1 ORDER BY deployment_references.created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
+    let deployments=sqlx::query_as::<_,DeploymentRow>("SELECT deployment_references.id, networks.slug AS network, transaction_hash, output_index, declared_hash_type::text AS hash_type, declared_code_hash AS code_hash FROM deployment_references INNER JOIN networks ON networks.id=deployment_references.network_id WHERE release_id=$1 ORDER BY deployment_references.created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
     Ok(PublicReleaseDetail {
         id: row.id,
         namespace: row.namespace,
@@ -233,14 +233,16 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
     })
 }
 fn namespace_page(mut rows: Vec<NamespaceRow>, limit: u16) -> NamespacePage {
-    let next = rows.get(limit as usize).map(|r| {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
         Cursor {
             sort_key: r.normalized_name.clone(),
             id: r.id,
         }
         .encode()
     });
-    rows.truncate(limit as usize);
     NamespacePage {
         items: rows.into_iter().map(Into::into).collect(),
         page: PageMetadata {
@@ -250,14 +252,16 @@ fn namespace_page(mut rows: Vec<NamespaceRow>, limit: u16) -> NamespacePage {
     }
 }
 fn package_page(mut rows: Vec<PackageRow>, limit: u16) -> PackagePage {
-    let next = rows.get(limit as usize).map(|r| {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
         Cursor {
             sort_key: r.normalized_name.clone(),
             id: r.id,
         }
         .encode()
     });
-    rows.truncate(limit as usize);
     PackagePage {
         items: rows.into_iter().map(Into::into).collect(),
         page: PageMetadata {
@@ -271,14 +275,16 @@ async fn release_page(
     mut rows: Vec<ReleaseRow>,
     limit: u16,
 ) -> HttpResult<ReleasePage> {
-    let next = rows.get(limit as usize).map(|r| {
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = has_more.then(|| {
+        let r = rows.last().expect("nonempty page has a last row");
         Cursor {
             sort_key: r.normalized_version.clone(),
             id: r.id,
         }
         .encode()
     });
-    rows.truncate(limit as usize);
     let mut items = Vec::new();
     for r in rows {
         let d = release_detail(state, r.id).await?;

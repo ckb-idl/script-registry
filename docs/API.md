@@ -9,8 +9,9 @@ The registry publishes its generic API contract in two forms:
 
 Swagger is generated from the Axum handlers. The OpenAPI JSON is the stable
 machine-readable reference for clients and tooling. It covers health,
-authentication, namespace/package management, artifact upload, and immutable
-release publication. Public registry-read APIs arrive separately in issue #11.
+authentication, publication, public namespace/package/release resolution, and
+artifact retrieval. Public read routes are available at the documented
+`GET /namespaces`, package, release, and artifact paths in Swagger.
 
 ## Local GitHub OAuth setup
 
@@ -205,5 +206,6 @@ cookie automatically for the publication requests below.
   RFC 8785-canonicalized stored artifact. The database enforces this.
 - M1 stores deployment declarations. It does not verify transaction inclusion,
   code identity, liveness, or an IDL binding; those are M2 responsibilities.
-- No public read endpoint exists yet. Use the write responses and database test
-  suite for local demonstration until issue #11 adds registry reads.
+- Public namespace, package, release, artifact metadata, and exact-content
+  retrieval endpoints are available without authentication. Their pagination
+  and response schemas are documented in Swagger.
