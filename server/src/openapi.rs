@@ -6,6 +6,11 @@ use utoipa::{
 use crate::handlers::{
     auth::{AuthenticatedPublisherResponse, GitHubAuthorizationResponse},
     health::{HealthResponse, ReadyResponse},
+    publication::{
+        ArtifactResponse, CreateNamespaceRequest, CreatePackageRequest, DeploymentInput,
+        GrantPublisherRequest, MembershipResponse, NamespaceResponse, PackageResponse,
+        PublishReleaseRequest, ReleaseArtifactInput, ReleaseResponse,
+    },
 };
 
 struct CookieAuthAddon;
@@ -38,13 +43,30 @@ impl Modify for CookieAuthAddon {
         crate::handlers::auth::start_github_login,
         crate::handlers::health::health,
         crate::handlers::health::ready,
+        crate::handlers::publication::create_namespace,
+        crate::handlers::publication::create_package,
+        crate::handlers::publication::grant_publisher,
+        crate::handlers::publication::revoke_publisher,
+        crate::handlers::publication::upload_artifact,
+        crate::handlers::publication::publish_release,
     ),
     components(
         schemas(
             AuthenticatedPublisherResponse,
+            ArtifactResponse,
+            CreateNamespaceRequest,
+            CreatePackageRequest,
+            DeploymentInput,
+            GrantPublisherRequest,
             GitHubAuthorizationResponse,
             HealthResponse,
+            MembershipResponse,
+            NamespaceResponse,
+            PackageResponse,
+            PublishReleaseRequest,
             ReadyResponse,
+            ReleaseArtifactInput,
+            ReleaseResponse,
         )
     ),
 )]

@@ -125,7 +125,18 @@ impl From<reqwest::Error> for AppError {
 
 impl From<sqlx::Error> for AppError {
     fn from(value: sqlx::Error) -> Self {
-        Self::ServiceUnavailable(value.to_string())
+        match &value {
+            sqlx::Error::Database(error) => match error.code().as_deref() {
+                Some("23505") | Some("55000") => {
+                    Self::Conflict("resource conflicts with existing immutable state".to_string())
+                }
+                Some("23503") | Some("23514") | Some("22001") => Self::UnprocessableEntity(
+                    "request violates publication constraints".to_string(),
+                ),
+                _ => Self::ServiceUnavailable(value.to_string()),
+            },
+            _ => Self::ServiceUnavailable(value.to_string()),
+        }
     }
 }
 

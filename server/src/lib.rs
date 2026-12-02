@@ -8,6 +8,7 @@ pub mod error;
 pub mod handlers;
 pub mod middleware;
 pub mod openapi;
+pub mod publication;
 pub mod state;
 pub mod storage;
 pub mod telemetry;

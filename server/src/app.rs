@@ -1,6 +1,8 @@
 use axum::{
-    Router, middleware as axum_middleware,
-    routing::{get, post},
+    Router,
+    extract::DefaultBodyLimit,
+    middleware as axum_middleware,
+    routing::{delete, get, post},
 };
 
 #[cfg(feature = "swagger-ui")]
@@ -11,9 +13,14 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
+    artifacts::ArtifactLimits,
     error::HttpResult,
     handlers::auth::{complete_github_login, current_publisher, logout, start_github_login},
     handlers::health::{health, ready},
+    handlers::publication::{
+        create_namespace, create_package, grant_publisher, publish_release, revoke_publisher,
+        upload_artifact,
+    },
     middleware::{rate_limit, request_id, tracing},
     state::AppState,
 };
@@ -26,6 +33,21 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
         .route("/auth/github/callback", get(complete_github_login))
         .route("/auth/me", get(current_publisher))
         .route("/auth/logout", post(logout))
+        .route("/namespaces", post(create_namespace))
+        .route("/namespaces/{namespace}/members", post(grant_publisher))
+        .route(
+            "/namespaces/{namespace}/members/{publisher_id}",
+            delete(revoke_publisher),
+        )
+        .route("/namespaces/{namespace}/packages", post(create_package))
+        .route(
+            "/namespaces/{namespace}/artifacts",
+            post(upload_artifact).layer(DefaultBodyLimit::max(ArtifactLimits::default().request)),
+        )
+        .route(
+            "/namespaces/{namespace}/packages/{package}/releases",
+            post(publish_release),
+        )
         .route("/health", get(health))
         .route("/health/ready", get(ready));
 

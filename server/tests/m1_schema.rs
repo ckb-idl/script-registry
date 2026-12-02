@@ -18,6 +18,7 @@ use script_registry_server::{
     auth::{GitHubIdentity, PublisherStatus, publishers::upsert_github_publisher},
     storage::{ArtifactStorageError, artifact_path, get_exact},
 };
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
 use tower::ServiceExt;
@@ -369,6 +370,128 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve authenticated request");
         assert_eq!(authenticated.status(), StatusCode::OK);
+
+        let owner_session = create_session(&mut redis, publisher_id)
+            .await
+            .expect("create owner session");
+        let created_namespace = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(
+                        json!({ "name": "publish_test", "title": "Publish Test" }).to_string(),
+                    ))
+                    .expect("build namespace request"),
+            )
+            .await
+            .expect("serve namespace request");
+        assert_eq!(created_namespace.status(), StatusCode::CREATED);
+
+        let created_package = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(
+                        json!({ "name": "simple_lock", "title": "Simple Lock" }).to_string(),
+                    ))
+                    .expect("build package request"),
+            )
+            .await
+            .expect("serve package request");
+        assert_eq!(created_package.status(), StatusCode::CREATED);
+
+        let uploaded_bytes = b"publication endpoint artifact";
+        let uploaded_sha256 = format!("0x{}", hex::encode(Sha256::digest(uploaded_bytes)));
+        let uploaded_artifact = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/artifacts")
+                    .header("content-type", "application/octet-stream")
+                    .header("x-artifact-kind", "other")
+                    .header("x-artifact-sha256", &uploaded_sha256)
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(uploaded_bytes.to_vec()))
+                    .expect("build artifact request"),
+            )
+            .await
+            .expect("serve artifact request");
+        assert_eq!(uploaded_artifact.status(), StatusCode::CREATED);
+
+        let release_body = json!({
+            "version": "1.0.0",
+            "metadata": {},
+            "deployments": [{
+                "network": "ckb_testnet",
+                "transaction_hash": format!("0x{}", "11".repeat(32)),
+                "output_index": 0,
+                "hash_type": "data",
+                "code_hash": format!("0x{}", "22".repeat(32))
+            }],
+            "artifacts": [{
+                "sha256": uploaded_sha256,
+                "role": "other",
+                "filename": "artifact.bin"
+            }]
+        });
+        let published_release = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(release_body.to_string()))
+                    .expect("build release request"),
+            )
+            .await
+            .expect("serve release request");
+        assert_eq!(published_release.status(), StatusCode::CREATED);
+
+        let duplicate_release = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(release_body.to_string()))
+                    .expect("build duplicate release request"),
+            )
+            .await
+            .expect("serve duplicate release request");
+        assert_eq!(duplicate_release.status(), StatusCode::CONFLICT);
+
+        let non_member_session = create_session(&mut redis, github_account.publisher_id)
+            .await
+            .expect("create non-member session");
+        let denied_package = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={non_member_session}"))
+                    .body(Body::from(
+                        json!({ "name": "denied", "title": "Denied" }).to_string(),
+                    ))
+                    .expect("build non-member package request"),
+            )
+            .await
+            .expect("serve non-member package request");
+        assert_eq!(denied_package.status(), StatusCode::FORBIDDEN);
 
         sqlx::query("UPDATE publishers SET status = 'disabled' WHERE id = $1")
             .bind(github_account.publisher_id)
