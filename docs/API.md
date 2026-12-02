@@ -88,6 +88,22 @@ publishers may publish but cannot manage membership.
 All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
 
+### Rate and resource limits
+
+Limits are enforced per client in one-minute Redis windows. Initial M1 limits
+are intentionally conservative:
+
+| Category | Limit per minute |
+| --- | ---: |
+| OAuth and session routes | 20 |
+| Namespace/package/release mutations | 30 |
+| Artifact uploads | 10 |
+| Other non-health routes | 100 |
+
+Artifact uploads also have the route-level whole-request limit and the
+kind-specific limits defined in the [Artifact Storage Policy](ARTIFACT_STORAGE.md).
+A rate-limited request receives `429` and a retry-after value.
+
 ### Local demonstration
 
 Complete the Swagger authentication test first. Keep Swagger open in that same

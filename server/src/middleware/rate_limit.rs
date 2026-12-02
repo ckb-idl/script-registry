@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, State},
-    http::Request,
+    http::{Method, Request},
     middleware::Next,
     response::Response,
 };
@@ -14,20 +14,29 @@ use crate::{
     state::AppState,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateCategory {
+    OAuth,
+    Publication,
+    ArtifactUpload,
     Other,
 }
 
 impl RateCategory {
     fn limit(self) -> u64 {
         match self {
+            Self::OAuth => 20,
+            Self::Publication => 30,
+            Self::ArtifactUpload => 10,
             Self::Other => 100,
         }
     }
 
     fn key(self) -> &'static str {
         match self {
+            Self::OAuth => "oauth",
+            Self::Publication => "publication",
+            Self::ArtifactUpload => "artifact-upload",
             Self::Other => "other",
         }
     }
@@ -44,7 +53,7 @@ pub async fn rate_limit(
         return Ok(next.run(request).await);
     }
 
-    let category = classify(path);
+    let category = classify(request.method(), path);
     let principal = principal_key(
         &request,
         state.config.trust_proxy_headers,
@@ -69,9 +78,40 @@ pub async fn rate_limit(
     Ok(next.run(request).await)
 }
 
-fn classify(_path: &str) -> RateCategory {
-    // Put the paths that would make it RPC consuming later
-    RateCategory::Other
+fn classify(method: &Method, path: &str) -> RateCategory {
+    if path.starts_with("/auth/") {
+        RateCategory::OAuth
+    } else if *method == Method::POST
+        && path.starts_with("/namespaces/")
+        && path.ends_with("/artifacts")
+    {
+        RateCategory::ArtifactUpload
+    } else if *method != Method::GET && path.starts_with("/namespaces") {
+        RateCategory::Publication
+    } else {
+        RateCategory::Other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+
+    use super::{RateCategory, classify};
+
+    #[test]
+    fn publication_routes_have_cost_appropriate_categories() {
+        assert_eq!(
+            classify(&Method::POST, "/namespaces/example/artifacts"),
+            RateCategory::ArtifactUpload
+        );
+        assert_eq!(
+            classify(&Method::POST, "/namespaces/example/packages"),
+            RateCategory::Publication
+        );
+        assert_eq!(classify(&Method::GET, "/auth/me"), RateCategory::OAuth);
+        assert_eq!(classify(&Method::GET, "/openapi.json"), RateCategory::Other);
+    }
 }
 
 fn principal_key(
