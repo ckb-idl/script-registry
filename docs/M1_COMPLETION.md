@@ -24,9 +24,12 @@ retrieves the release and exact artifact bytes through public HTTP routes.
 
 The fixture demonstrates both required M1 publication cases:
 
-1. A release with an attached opaque artifact and deployment declaration.
+1. A release with a canonical IDL attachment, where `idl_sha256` equals the
+   uploaded digest and `idl_binding` is `pending`.
 2. A release without an IDL attachment, where `idl_sha256` is `null` and
    `idl_binding` is `not_applicable`.
+3. Public pagination across a continuation cursor, plus invalid limit/cursor
+   error responses.
 
 Run the evidence suite locally against disposable services:
 

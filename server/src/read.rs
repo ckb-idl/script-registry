@@ -71,7 +71,7 @@ impl Cursor {
             .map_err(|_| invalid_cursor())?;
         let payload =
             serde_json::from_slice::<CursorPayload>(&bytes).map_err(|_| invalid_cursor())?;
-        if payload.version != 1 || payload.sort_key.is_empty() {
+        if payload.version != 1 || payload.sort_key.is_empty() || payload.sort_key.contains('\0') {
             return Err(invalid_cursor());
         }
         Ok(Self {
@@ -169,6 +169,15 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn cursor_rejects_nul_sort_keys() {
+        let cursor = Cursor {
+            sort_key: "bad\0key".to_string(),
+            id: Uuid::new_v4(),
+        };
+        assert!(Cursor::decode(&cursor.encode()).is_err());
     }
 
     #[test]
