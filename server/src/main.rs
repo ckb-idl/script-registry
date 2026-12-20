@@ -19,6 +19,7 @@ async fn main() -> HttpResult<()> {
     let postgres_options = config.postgres_connection_options()?;
     let pool = database::build_pool(postgres_options).await?;
     database::run_migrations(&pool).await?;
+    database::ensure_network(&pool, &config.ckb.testnet).await?;
 
     let redis_info = config.redis_connection_info()?;
     let mut redis = cache::build_redis(redis_info).await?;

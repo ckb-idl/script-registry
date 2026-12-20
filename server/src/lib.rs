@@ -10,6 +10,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod publication;
 pub mod read;
+pub mod rpc;
 pub mod state;
 pub mod storage;
 pub mod telemetry;

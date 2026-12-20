@@ -1,6 +1,6 @@
 use redis::{IntoConnectionInfo, RedisConnectionInfo};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use std::{env, fmt, net::IpAddr, str::FromStr};
+use std::{env, fmt, net::IpAddr, str::FromStr, time::Duration};
 
 use crate::error::{AppError, HttpResult};
 
@@ -26,8 +26,32 @@ impl NodeEnv {
     }
 }
 
+const DEFAULT_CKB_TESTNET_RPC_URL: &str = "https://testnet.ckbapp.dev/";
+const DEFAULT_CKB_TESTNET_GENESIS_HASH: &str =
+    "0x10639e0895502b5688a6be8cf69460d76541bfa4821629d86d62ba0aae3f9606";
+
+#[derive(Debug, Clone)]
+pub struct CkbNetworkConfig {
+    pub slug: String,
+    pub display_name: String,
+    pub genesis_hash: [u8; 32],
+    pub rpc_urls: Vec<reqwest::Url>,
+    pub request_timeout: Duration,
+    pub max_concurrency: usize,
+    pub poll_interval: Duration,
+    pub required_confirmations: u64,
+    pub reorg_recheck_depth: u64,
+    pub max_retry_attempts: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CkbConfig {
+    pub testnet: CkbNetworkConfig,
+}
+
 #[derive(Clone)]
 pub struct Config {
+    pub ckb: CkbConfig,
     pub node_env: NodeEnv,
     pub port: u16,
     pub db_host: String,
@@ -62,6 +86,7 @@ pub struct Config {
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
+            .field("ckb", &self.ckb)
             .field("node_env", &self.node_env)
             .field("port", &self.port)
             .field("db_host", &self.db_host)
@@ -123,6 +148,10 @@ impl Config {
                     "NODE_ENV could not be read: {error}"
                 )));
             }
+        };
+
+        let ckb = CkbConfig {
+            testnet: parse_ckb_testnet_config()?,
         };
 
         let port = optional_parse("PORT", 3000)?;
@@ -201,6 +230,7 @@ impl Config {
         let app_version = env!("CARGO_PKG_VERSION").to_string();
 
         Ok(Self {
+            ckb,
             node_env,
             port,
             db_host,
@@ -285,6 +315,122 @@ impl Config {
 
 fn required(name: &str) -> Result<String, AppError> {
     optional(name).ok_or_else(|| AppError::Config(format!("{name} is required")))
+}
+
+fn parse_ckb_testnet_config() -> Result<CkbNetworkConfig, AppError> {
+    let rpc_urls = parse_rpc_urls(
+        "CKB_TESTNET_RPC_URLS",
+        optional("CKB_TESTNET_RPC_URLS")
+            .as_deref()
+            .unwrap_or(DEFAULT_CKB_TESTNET_RPC_URL),
+    )?;
+    let genesis_hash = parse_hash32(
+        "CKB_TESTNET_GENESIS_HASH",
+        optional("CKB_TESTNET_GENESIS_HASH")
+            .as_deref()
+            .unwrap_or(DEFAULT_CKB_TESTNET_GENESIS_HASH),
+    )?;
+    let request_timeout_secs = optional_parse("CKB_RPC_TIMEOUT_SECS", 10_u64)?;
+    let max_concurrency = optional_parse("CKB_RPC_MAX_CONCURRENCY", 4_usize)?;
+    let poll_interval_secs = optional_parse("CKB_VERIFICATION_POLL_SECS", 30_u64)?;
+    let required_confirmations = optional_parse("CKB_REQUIRED_CONFIRMATIONS", 24_u64)?;
+    let reorg_recheck_depth = optional_parse("CKB_REORG_RECHECK_DEPTH", 24_u64)?;
+    let max_retry_attempts = optional_parse("CKB_MAX_RETRY_ATTEMPTS", 20_u32)?;
+
+    if request_timeout_secs == 0 {
+        return Err(AppError::Config(
+            "CKB_RPC_TIMEOUT_SECS must be greater than zero".to_string(),
+        ));
+    }
+    if max_concurrency == 0 {
+        return Err(AppError::Config(
+            "CKB_RPC_MAX_CONCURRENCY must be greater than zero".to_string(),
+        ));
+    }
+    if poll_interval_secs == 0 {
+        return Err(AppError::Config(
+            "CKB_VERIFICATION_POLL_SECS must be greater than zero".to_string(),
+        ));
+    }
+    if required_confirmations == 0 {
+        return Err(AppError::Config(
+            "CKB_REQUIRED_CONFIRMATIONS must be greater than zero".to_string(),
+        ));
+    }
+    if reorg_recheck_depth == 0 {
+        return Err(AppError::Config(
+            "CKB_REORG_RECHECK_DEPTH must be greater than zero".to_string(),
+        ));
+    }
+    if max_retry_attempts == 0 {
+        return Err(AppError::Config(
+            "CKB_MAX_RETRY_ATTEMPTS must be greater than zero".to_string(),
+        ));
+    }
+
+    Ok(CkbNetworkConfig {
+        slug: "ckb_testnet".to_string(),
+        display_name: "CKB Testnet (Pudge)".to_string(),
+        genesis_hash,
+        rpc_urls,
+        request_timeout: Duration::from_secs(request_timeout_secs),
+        max_concurrency,
+        poll_interval: Duration::from_secs(poll_interval_secs),
+        required_confirmations,
+        reorg_recheck_depth,
+        max_retry_attempts,
+    })
+}
+
+fn parse_rpc_urls(name: &str, value: &str) -> Result<Vec<reqwest::Url>, AppError> {
+    let urls: Vec<_> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            let url = reqwest::Url::parse(value).map_err(|error| {
+                AppError::Config(format!("{name} contains invalid URL '{value}': {error}"))
+            })?;
+
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err(AppError::Config(format!(
+                    "{name} URL '{value}' must use http or https and include a host"
+                )));
+            }
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(AppError::Config(format!(
+                    "{name} URL '{value}' must not contain credentials"
+                )));
+            }
+
+            Ok(url)
+        })
+        .collect::<Result<_, AppError>>()?;
+
+    if urls.is_empty() {
+        return Err(AppError::Config(format!(
+            "{name} must contain at least one URL"
+        )));
+    }
+    if urls.len() > 8 {
+        return Err(AppError::Config(format!(
+            "{name} must contain no more than 8 URLs"
+        )));
+    }
+
+    Ok(urls)
+}
+
+fn parse_hash32(name: &str, value: &str) -> Result<[u8; 32], AppError> {
+    let value = value.strip_prefix("0x").unwrap_or(value);
+    let bytes = hex::decode(value)
+        .map_err(|error| AppError::Config(format!("{name} must be hex: {error}")))?;
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        AppError::Config(format!(
+            "{name} must contain exactly 32 bytes, got {}",
+            bytes.len()
+        ))
+    })
 }
 
 fn optional(name: &str) -> Option<String> {
@@ -388,5 +534,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn parses_the_testnet_genesis_hash() {
+        let hash = parse_hash32("CKB_TESTNET_GENESIS_HASH", DEFAULT_CKB_TESTNET_GENESIS_HASH)
+            .expect("default testnet genesis hash is valid");
+
+        assert_eq!(hash.len(), 32);
+        assert_eq!(hash[0], 0x10);
+        assert_eq!(hash[31], 0x06);
+    }
+
+    #[test]
+    fn rejects_invalid_network_urls() {
+        assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "not-a-url").is_err());
+        assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "https://user:secret@example.com").is_err());
+        assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "https://testnet.ckbapp.dev/").is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_genesis_hash_lengths() {
+        assert!(parse_hash32("CKB_TESTNET_GENESIS_HASH", "0x1234").is_err());
+        assert!(parse_hash32("CKB_TESTNET_GENESIS_HASH", "not-hex").is_err());
     }
 }

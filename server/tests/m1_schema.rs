@@ -1,13 +1,10 @@
-use std::{env, fs, net::IpAddr, sync::Arc};
+use std::{env, fs, net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
-use script_registry_server::auth::{
-    NamespacePermission, authorization::require_namespace_permission,
-};
 use script_registry_server::db::database;
 use script_registry_server::{
     artifacts::{
@@ -17,6 +14,10 @@ use script_registry_server::{
     auth::oauth::{PendingAuthorization, store_pending_authorization, take_pending_authorization},
     auth::{GitHubIdentity, PublisherStatus, publishers::upsert_github_publisher},
     storage::{ArtifactStorageError, artifact_path, get_exact},
+};
+use script_registry_server::{
+    auth::{NamespacePermission, authorization::require_namespace_permission},
+    config::{CkbConfig, CkbNetworkConfig},
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -48,8 +49,28 @@ fn test_redis_url() -> Option<String> {
     env::var("TEST_REDIS_URL").ok()
 }
 
+fn test_ckb_config() -> CkbConfig {
+    let bytes = [0u8; 32];
+    let testnet_config = CkbNetworkConfig {
+        slug: "testnet".to_string(),
+        display_name: "ckb_testnet".to_string(),
+        genesis_hash: bytes,
+        rpc_urls: Vec::new(),
+        request_timeout: Duration::from_secs(10),
+        max_concurrency: 3,
+        poll_interval: Duration::from_secs(2),
+        required_confirmations: 3,
+        reorg_recheck_depth: 4,
+        max_retry_attempts: 5,
+    };
+    CkbConfig {
+        testnet: testnet_config,
+    }
+}
+
 fn test_config() -> Config {
     Config {
+        ckb: test_ckb_config(),
         node_env: NodeEnv::Development,
         port: 3000,
         db_host: "127.0.0.1".to_string(),
@@ -119,6 +140,95 @@ fn artifact_storage_key(sha256: &[u8]) -> String {
     format!("sha256/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
+// Run within the existing suite: separate tests must not race its schema reset.
+async fn network_bootstrap_preserves_identity(pool: &PgPool) {
+    use script_registry_server::error::AppError;
+
+    let mut network = test_ckb_config().testnet;
+    network.slug = "bootstrap_testnet".to_string();
+    network.display_name = "Bootstrap test network".to_string();
+    network.genesis_hash = [0x77; 32];
+
+    database::ensure_network(pool, &network)
+        .await
+        .expect("first startup creates the network");
+    let original: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(original.1, network.display_name);
+    assert_eq!(original.2, network.genesis_hash.to_vec());
+
+    database::ensure_network(pool, &network)
+        .await
+        .expect("matching existing identity is reusable");
+    let repeated: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(repeated, original, "restart must preserve the network row");
+
+    let mut mismatch = network.clone();
+    mismatch.genesis_hash = [0x88; 32];
+    let error = database::ensure_network(pool, &mismatch)
+        .await
+        .expect_err("a conflicting configured genesis must fail startup");
+    assert!(matches!(error, AppError::Config(ref message) if message.contains(&network.slug)));
+
+    let mut alias = network.clone();
+    alias.slug = "bootstrap_alias".to_string();
+    let error = database::ensure_network(pool, &alias)
+        .await
+        .expect_err("one genesis cannot acquire another network identity");
+    assert!(matches!(error, AppError::Conflict(_)));
+    let alias_count: i64 = sqlx::query_scalar("SELECT count(*) FROM networks WHERE slug = $1")
+        .bind(&alias.slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        alias_count, 0,
+        "rejected bootstrap must not insert an alias"
+    );
+    let preserved: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        preserved, original,
+        "failed bootstrap must preserve identity"
+    );
+
+    let mut concurrent = network.clone();
+    concurrent.slug = "bootstrap_concurrent".to_string();
+    concurrent.genesis_hash = [0x99; 32];
+    let (first, second) = tokio::join!(
+        database::ensure_network(pool, &concurrent),
+        database::ensure_network(pool, &concurrent),
+    );
+    first.expect("first concurrent startup succeeds");
+    second.expect("second concurrent startup succeeds");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM networks WHERE slug = $1")
+        .bind(&concurrent.slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "concurrent startups must share one identity");
+
+    sqlx::query("DELETE FROM networks WHERE slug IN ($1, $2)")
+        .bind(&network.slug)
+        .bind(&concurrent.slug)
+        .execute(pool)
+        .await
+        .expect("remove unreferenced bootstrap fixtures");
+}
+
 #[tokio::test]
 async fn m1_schema_enforces_publication_boundaries() {
     let Some(database_url) = test_database_url() else {
@@ -130,6 +240,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         .await
         .expect("connect test database");
     reset_database(&pool).await;
+    network_bootstrap_preserves_identity(&pool).await;
 
     let publisher_id = Uuid::new_v4();
     let namespace_id = Uuid::new_v4();
