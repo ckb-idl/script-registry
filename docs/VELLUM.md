@@ -10,7 +10,7 @@ must opt in. Existing profiles default to display only. There is no backfill.
 
 ## Operator setup
 
-Run the API once to apply migrations through `0007`. Keep the signing key outside
+Run the API once to apply all pending migrations. Keep the signing key outside
 the API, repository, logs and container images. Prepare a separate worker process
 with these environment variables.
 

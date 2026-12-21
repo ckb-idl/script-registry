@@ -148,7 +148,9 @@ read checks the exact selection against Vellum, whose index can lag by a
 minute plus chain indexing time. Hide the profile on `404` (no current public
 match), `502` (invalid or stale response), or `503` (unavailable). Keep the
 listing usable. A missing match never selects another DID. On `409` during
-selection, refresh the picker. A session must map to exactly one GitHub
+selection, refresh the picker. Every successful PUT or DELETE invalidates
+older PUT requests waiting for a lookup, even if the selected DID remains
+the same or was already unset. A session must map to exactly one GitHub
 identity to select a profile.
 
 ## M1 publication API

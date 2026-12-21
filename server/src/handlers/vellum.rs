@@ -35,13 +35,14 @@ pub struct SelectVellumProfile {
 struct Account {
     id: Uuid,
     provider_subject: String,
+    vellum_revision: i64,
     vellum_consent: Option<Uuid>,
     vellum_did: Option<String>,
 }
 
 async fn account(db: &PgPool, publisher: Uuid) -> HttpResult<Option<Account>> {
     let mut rows = sqlx::query_as::<_, Account>(
-        "SELECT i.id, i.provider_subject, i.vellum_did, i.vellum_consent
+        "SELECT i.id, i.provider_subject, i.vellum_did, i.vellum_consent, i.vellum_revision
          FROM publisher_identities i JOIN publishers p ON p.id = i.publisher_id
          WHERE i.publisher_id = $1 AND p.status = 'active' AND i.provider = 'github'
          LIMIT 2",
@@ -101,16 +102,16 @@ pub async fn select_profile(
         .find(|profile| profile.did == request.did)
         .ok_or_else(mismatch)?;
 
-    // Do not overwrite an unlink or a different selection made during the remote lookup.
+    // An unlink followed by reselecting the same DID must also invalidate this lookup.
     let updated = sqlx::query(
-        "UPDATE publisher_identities i SET vellum_did = $1,
+        "UPDATE publisher_identities i SET vellum_did = $1, vellum_revision = i.vellum_revision + 1,
            vellum_consent = CASE WHEN NOT $6 THEN NULL
              WHEN i.vellum_did = $1 AND i.vellum_consent IS NOT NULL THEN i.vellum_consent
              ELSE gen_random_uuid() END
          FROM publishers p WHERE p.id = i.publisher_id AND p.status = 'active'
          AND i.id = $2 AND i.publisher_id = $3 AND i.provider = 'github'
          AND i.provider_subject = $4 AND i.vellum_did IS NOT DISTINCT FROM $5
-         AND i.vellum_consent IS NOT DISTINCT FROM $7
+         AND i.vellum_consent IS NOT DISTINCT FROM $7 AND i.vellum_revision = $8
          AND NOT EXISTS (SELECT 1 FROM publisher_identities other
              WHERE other.publisher_id = i.publisher_id AND other.provider = 'github' AND other.id <> i.id)",
     )
@@ -121,6 +122,7 @@ pub async fn select_profile(
     .bind(identity.vellum_did)
     .bind(request.issue_publication_claims)
     .bind(identity.vellum_consent)
+    .bind(identity.vellum_revision)
     .execute(&state.db)
     .await?;
     if updated.rows_affected() != 1 {
@@ -137,10 +139,13 @@ pub async fn clear_profile(
     State(state): State<AppState>,
     publisher: AuthenticatedPublisher,
 ) -> HttpResult<StatusCode> {
-    sqlx::query("UPDATE publisher_identities SET vellum_did = NULL, vellum_consent = NULL WHERE publisher_id = $1 AND vellum_did IS NOT NULL")
-        .bind(publisher.publisher_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE publisher_identities SET vellum_did = NULL, vellum_consent = NULL,
+         vellum_revision = vellum_revision + 1 WHERE publisher_id = $1 AND provider = 'github'",
+    )
+    .bind(publisher.publisher_id)
+    .execute(&state.db)
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -93,6 +93,62 @@ async fn publish(app: &Router, session: &str, version: &str, tag: u8, expected: 
     .await
 }
 
+async fn check_stale_consent(state: &AppState, session: &str) {
+    let current = client(state);
+    let mut delayed = state.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let gate = (started.clone(), resume.clone());
+    let stub = Router::new().route(
+        "/api/resolve/github/123456",
+        get(move || async move {
+            gate.0.notify_one();
+            gate.1.notified().await;
+            Json(lookup("123456", &[CHOSEN]))
+        }),
+    );
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    delayed.vellum = VellumEndpoint::Loopback(socket.local_addr().unwrap().port());
+    let server = tokio::spawn(async move { axum::serve(socket, stub).await.unwrap() });
+    let slow = client(&delayed);
+    let display = json!({"did": CHOSEN, "issue_publication_claims": false});
+
+    // Repeat the original visible state while an older opt-in waits for the resolver.
+    for actions in [&["DELETE"][..], &["DELETE", "PUT"], &["PUT"]] {
+        let stale = request(
+            &slow,
+            "PUT",
+            SETTINGS,
+            session,
+            json!({"did": CHOSEN, "issue_publication_claims": true}),
+            409,
+        );
+        let update = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+                .await
+                .unwrap();
+            for method in actions {
+                if *method == "DELETE" {
+                    request(&current, "DELETE", SETTINGS, session, Value::Null, 204).await;
+                } else {
+                    request(&current, "PUT", SETTINGS, session, display.clone(), 200).await;
+                }
+            }
+            resume.notify_one();
+        };
+        tokio::join!(stale, update);
+        let settings = request(&current, "GET", SETTINGS, session, Value::Null, 200).await;
+        assert_eq!(settings["issue_publication_claims"], false);
+        if actions == ["DELETE"] {
+            assert!(settings["selected_did"].is_null());
+            request(&current, "PUT", SETTINGS, session, display.clone(), 200).await;
+        } else {
+            assert_eq!(settings["selected_did"], CHOSEN);
+        }
+    }
+    server.abort();
+}
+
 pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     let responses = Arc::new(Mutex::new((
         StatusCode::OK,
@@ -173,6 +229,7 @@ pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     )
     .await;
     get(&by_release, 404).await;
+    check_stale_consent(&state, &session).await;
     request(&app, "PUT", SETTINGS, &session, json!({"did": CHOSEN}), 200).await;
     let selected = request(&app, "GET", SETTINGS, &session, Value::Null, 200).await;
     assert_eq!(selected["selected_did"], CHOSEN);
