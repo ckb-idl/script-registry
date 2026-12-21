@@ -86,11 +86,17 @@ ALTER TABLE deployment_references DISABLE TRIGGER deployment_references_immutabl
 UPDATE deployment_references deployments
 SET executable_artifact_id = executable.id
 FROM (
-    SELECT release_id, min(id) AS id
-    FROM release_artifacts
-    WHERE role = 'executable'
-    GROUP BY release_id
-    HAVING count(*) = 1
+    SELECT candidates.release_id, artifacts.id
+    FROM (
+        SELECT release_id
+        FROM release_artifacts
+        WHERE role = 'executable'
+        GROUP BY release_id
+        HAVING count(*) = 1
+    ) candidates
+    INNER JOIN release_artifacts artifacts
+        ON artifacts.release_id = candidates.release_id
+       AND artifacts.role = 'executable'
 ) executable
 WHERE deployments.executable_artifact_id IS NULL
   AND deployments.release_id = executable.release_id;

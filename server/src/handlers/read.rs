@@ -406,10 +406,10 @@ async fn deployment_verification(
     has_idl: bool,
 ) -> HttpResult<DeploymentVerificationResponse> {
     let claims = sqlx::query_as::<_, VerificationClaimRow>(
-        "SELECT claim_type::text AS claim_type, status::text AS status, evidence, observed_at, expires_at \
+        "SELECT DISTINCT ON (claim_type) claim_type::text AS claim_type, status::text AS status, evidence, observed_at, expires_at \
          FROM verification_claims \
          WHERE deployment_reference_id = $1 AND issuer = 'registry'::verification_claim_issuer \
-         ORDER BY recorded_at DESC, id DESC",
+         ORDER BY claim_type, recorded_at DESC, id DESC",
     )
     .bind(deployment_id)
     .fetch_all(&state.db)
@@ -425,38 +425,23 @@ async fn deployment_verification(
     }
     let newest = latest.values().max_by_key(|claim| claim.observed_at);
     let now = Utc::now();
-    let (observed_at_unix_secs, checked_at_unix_secs, freshness) = newest
+    let (observed_at_unix_secs, checked_at_unix_secs) = newest
         .map(|claim| {
             let observed = timestamp_secs(claim.observed_at);
-            let checked = claim
-                .evidence
-                .get("checked_at_unix_secs")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(observed);
-            let stale_by_age = now
-                .timestamp()
-                .saturating_sub(i64::try_from(checked).unwrap_or(i64::MAX))
-                as u64
-                > VERIFICATION_FRESHNESS_SECS;
-            let stale_by_expiry = claim.expires_at.is_some_and(|expires| expires < now);
-            (
-                Some(observed),
-                Some(checked),
-                if stale_by_age || stale_by_expiry {
-                    VerificationFreshness::Stale
-                } else {
-                    VerificationFreshness::Fresh
-                },
-            )
+            (Some(observed), Some(claim_checked_at_unix_secs(claim)))
         })
-        .unwrap_or((None, None, VerificationFreshness::Unknown));
-    let stale = matches!(freshness, VerificationFreshness::Stale);
+        .unwrap_or((None, None));
+    let freshness = if latest.values().any(|claim| claim_is_stale(claim, now)) {
+        VerificationFreshness::Stale
+    } else {
+        VerificationFreshness::Fresh
+    };
     let state_for = |claim_type: &str, default: VerificationState| {
-        let state = latest
-            .get(claim_type)
-            .map(|claim| claim_state(&claim.status))
-            .unwrap_or(default);
-        if stale && matches!(state, VerificationState::Verified) {
+        let Some(claim) = latest.get(claim_type) else {
+            return default;
+        };
+        let state = claim_state(&claim.status);
+        if claim_is_stale(claim, now) && matches!(state, VerificationState::Verified) {
             VerificationState::Unavailable
         } else {
             state
@@ -490,6 +475,26 @@ async fn deployment_verification(
 
 fn timestamp_secs(value: DateTime<Utc>) -> u64 {
     u64::try_from(value.timestamp()).unwrap_or(0)
+}
+
+fn claim_checked_at_unix_secs(claim: &VerificationClaimRow) -> u64 {
+    claim
+        .evidence
+        .get("checked_at_unix_secs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| timestamp_secs(claim.observed_at))
+}
+
+fn verification_age_secs(now_unix_secs: i64, checked_at_unix_secs: u64) -> u64 {
+    now_unix_secs
+        .saturating_sub(i64::try_from(checked_at_unix_secs).unwrap_or(i64::MAX))
+        .max(0) as u64
+}
+
+fn claim_is_stale(claim: &VerificationClaimRow, now: DateTime<Utc>) -> bool {
+    verification_age_secs(now.timestamp(), claim_checked_at_unix_secs(claim))
+        > VERIFICATION_FRESHNESS_SECS
+        || claim.expires_at.is_some_and(|expires| expires < now)
 }
 
 fn claim_state(status: &str) -> VerificationState {
@@ -568,5 +573,12 @@ mod tests {
             ]),
             VerificationState::Pending
         ));
+    }
+
+    #[test]
+    fn future_check_times_have_zero_age() {
+        assert_eq!(verification_age_secs(100, 200), 0);
+        assert_eq!(verification_age_secs(5_000, 1_000), 4_000);
+        assert!(verification_age_secs(5_000, 1_000) > VERIFICATION_FRESHNESS_SECS);
     }
 }
