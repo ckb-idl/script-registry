@@ -13,3 +13,4 @@ pub mod read;
 pub mod state;
 pub mod storage;
 pub mod telemetry;
+pub mod vellum;

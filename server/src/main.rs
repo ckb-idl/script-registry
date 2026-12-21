@@ -28,7 +28,8 @@ async fn main() -> HttpResult<()> {
     // let jobs
 
     let port = config.port;
-    let state = AppState::new(config, pool.clone(), redis, storage);
+    let mut state = AppState::new(config, pool.clone(), redis, storage);
+    state.vellum_claims_enabled = std::env::var("VELLUM_RELEASE_CLAIMS").as_deref() == Ok("true");
     let app = build_app(state)?;
 
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;

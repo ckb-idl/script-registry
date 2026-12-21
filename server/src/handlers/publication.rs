@@ -428,6 +428,9 @@ pub async fn publish_release(
         sqlx::query("INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, $3::artifact_role, $4)")
             .bind(release_id).bind(digest.to_vec()).bind(role).bind(&attachment.filename).execute(&mut *transaction).await.map_err(AppError::from)?;
     }
+    if state.vellum_claims_enabled {
+        crate::vellum::issuance::enqueue(&mut transaction, release_id).await?;
+    }
     let coordinate = format!("{}/{}@{}", namespace.normalized_name, package_name, version);
     record_audit(
         &mut transaction,

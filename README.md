@@ -37,6 +37,10 @@ and the generated OpenAPI JSON at `http://localhost:3000/openapi.json`. See
 [API reference and local authentication testing](docs/API.md) for GitHub OAuth
 setup and a Swagger-based session test.
 
+Publishers can [display a verified Vellum profile](docs/API.md#optional-vellum-publisher-profiles).
+An optional [publication issuer](docs/VELLUM.md) can issue a receipt for each new
+release with separate consent. The API runs without a wallet.
+
 The [M1 completion evidence](docs/M1_COMPLETION.md) records the end-to-end
 publication/retrieval fixture, validation commands, and the M2 verification
 boundary.
@@ -116,6 +120,7 @@ docker build --secret id=proxy_ca,src=/path/to/ca-bundle.pem \
 ```sh
 cargo fmt --manifest-path server/Cargo.toml --all -- --check
 cargo test --manifest-path server/Cargo.toml --locked
+cargo test --manifest-path server/Cargo.toml --locked --features vellum-issuer
 cargo build --manifest-path server/Cargo.toml --locked
 docker compose config --quiet
 ```

@@ -9,8 +9,8 @@ The registry publishes its generic API contract in two forms:
 
 Swagger is generated from the Axum handlers. The OpenAPI JSON is the stable
 machine-readable reference for clients and tooling. It covers health,
-authentication, publication, public namespace/package/release resolution, and
-artifact retrieval. Public read routes are available at the documented
+authentication, optional Vellum profiles, publication, public namespace/package/release
+resolution, and artifact retrieval. Public read routes are available at the documented
 `GET /namespaces`, package, release, and artifact paths in Swagger.
 
 ## Local GitHub OAuth setup
@@ -74,6 +74,84 @@ Public endpoints include health, OpenAPI, Swagger, and OAuth initiation and
 callback. `GET /auth/me` and every publication mutation require the browser
 session. Namespace owners may publish and manage membership; namespace
 publishers may publish but cannot manage membership.
+
+## Optional Vellum publisher profiles
+
+After GitHub sign-in, let a publisher choose whether to display a Vellum DID
+and its reputation. The registry uses the numeric GitHub ID stored by OAuth.
+The picker and public profile refreshes send that ID to
+[Vellum](https://usevellum.xyz) for a public lookup. The request never
+includes registry cookies or GitHub tokens.
+
+1. Call `GET /auth/me/vellum` with the registry session. The result contains
+   `selected_did` (initially `null`), `matches`, `publication_claims_available`
+   and `issue_publication_claims`. If the list is empty, offer
+   [GitHub verification](https://dashboard.usevellum.xyz/verify).
+2. Ask the publisher to confirm one DID, even for a single match. Explain
+   that the profile will be public on their namespaces and releases.
+   For display only, send the chosen DID to `PUT /auth/me/vellum`, for example
+   `{"did":"did:ckb:ceirceirceirceirceirceirceirceir"}`. The server repeats
+   the lookup and rejects an unlisted DID with `422`.
+3. Use `DELETE /auth/me/vellum` to remove the selection. This returns `204`
+   and works while Vellum is offline. It also withdraws publication consent.
+
+When `publication_claims_available` is true, offer a **separate unchecked
+choice** to issue permanent public receipts for future releases. Explain that
+these link the publisher’s DID with the package, version, release UUID and
+publication time. To enable it, send both fields to `PUT /auth/me/vellum`.
+
+```json
+{
+  "did": "did:ckb:ceirceirceirceirceirceirceirceir",
+  "issue_publication_claims": true
+}
+```
+
+The PUT response remains the selected public profile. GET returns the saved
+choice. PUT with false or an omitted flag disables future issuance. Enabling
+it on a disabled server returns `409`. Unlinking or selecting another DID cancels
+unsent work. Already broadcast transactions cannot be recalled. Publication
+returns the ordinary `201` before issuance. See [worker setup](VELLUM.md).
+
+Fetch the profile separately from a registry listing. The same publisher
+can own a namespace and publish in someone else's namespace.
+
+| Public endpoint | Whose profile appears |
+| --- | --- |
+| `GET /publishers/{publisher_id}/vellum` | The selected publisher |
+| `GET /namespaces/{namespace}/owner/vellum` | The current namespace owner |
+| `GET /releases/{release_id}/publisher/vellum` | The publisher recorded on that release |
+
+A successful public lookup returns only the confirmed profile.
+
+```json
+{
+  "did": "did:ckb:ceirceirceirceirceirceirceirceir",
+  "profile_url": "https://usevellum.xyz/profile/did%3Ackb%3Aceirceirceirceirceirceirceirceir",
+  "reputation": 160,
+  "verified_at": 1797999990,
+  "evaluated_at": 1798000000,
+  "policy_version": "vellum.reputation.v9",
+  "network": "ckb_testnet"
+}
+```
+
+`reputation` is the DID's overall score out of 1,000. Both timestamps are
+Unix seconds. Vellum checked GitHub account control at `verified_at` and
+evaluated the score at `evaluated_at`. The registry trusts Vellum's public
+lookup for display and rechecks the binding before issuing a receipt. A match does not prove current DID control, script
+authorship or safety. Registry permissions, verification results and
+reputation scoring are unchanged.
+
+Migration `0006` stores the selected DID on the GitHub identity. Every public
+read checks the exact selection against Vellum, whose index can lag by a
+minute plus chain indexing time. Hide the profile on `404` (no current public
+match), `502` (invalid or stale response), or `503` (unavailable). Keep the
+listing usable. A missing match never selects another DID. On `409` during
+selection, refresh the picker. Every successful PUT or DELETE invalidates
+older PUT requests waiting for a lookup, even if the selected DID remains
+the same or was already unset. A session must map to exactly one GitHub
+identity to select a profile.
 
 ## M1 publication API
 

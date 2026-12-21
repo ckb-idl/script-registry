@@ -11,6 +11,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: PgPool,
     pub redis: redis::aio::ConnectionManager,
+    pub vellum_claims_enabled: bool,
+    pub vellum: crate::vellum::VellumEndpoint,
     pub storage: Arc<dyn ObjectStore>,
     // pub jobs: Arc<JobClient>
 }
@@ -27,6 +29,8 @@ impl AppState {
             config: Arc::new(config),
             db,
             redis,
+            vellum_claims_enabled: false,
+            vellum: crate::vellum::VellumEndpoint::Public,
             storage,
         }
     }
