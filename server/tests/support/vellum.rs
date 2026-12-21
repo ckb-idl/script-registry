@@ -67,6 +67,32 @@ async fn request(
     serde_json::from_slice(&bytes).unwrap()
 }
 
+#[cfg(feature = "vellum-issuer")]
+#[path = "issuer.rs"]
+mod issuer;
+
+fn client(state: &AppState) -> Router {
+    let peer = SocketAddr::from((*Uuid::new_v4().as_bytes(), 8080));
+    build_app(state.clone())
+        .unwrap()
+        .layer(axum::Extension(ConnectInfo(peer)))
+}
+
+async fn publish(app: &Router, session: &str, version: &str, tag: u8, expected: u16) -> Value {
+    request(
+        app,
+        "POST",
+        "/namespaces/ckb_idl/packages/simple_lock/releases",
+        session,
+        json!({"version":version,"metadata":{},"artifacts":[],"deployments":[{
+            "network":"ckb_testnet","transaction_hash": format!("0x{}",hex::encode([tag;32])),
+            "output_index":0,"hash_type":"data","code_hash":format!("0x{}", "64".repeat(32))
+        }]}),
+        expected,
+    )
+    .await
+}
+
 pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     let responses = Arc::new(Mutex::new((
         StatusCode::OK,
@@ -104,23 +130,13 @@ pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     .unwrap();
     let owner_session = create_session(&mut state.redis, owner).await.unwrap();
     let session = create_session(&mut state.redis, member).await.unwrap();
-    let peer = SocketAddr::from((*Uuid::new_v4().as_bytes(), 8080));
-    let app = build_app(state.clone())
-        .unwrap()
-        .layer(axum::Extension(ConnectInfo(peer)));
+    let disabled = client(&state);
+    let consent = json!({"did":CHOSEN,"issue_publication_claims":true});
+    request(&disabled, "PUT", SETTINGS, &session, consent.clone(), 409).await;
+    state.vellum_claims_enabled = true;
+    let app = client(&state);
     responses.lock().unwrap().0 = StatusCode::SERVICE_UNAVAILABLE;
-    let published = request(
-        &app,
-        "POST",
-        "/namespaces/ckb_idl/packages/simple_lock/releases",
-        &session,
-        json!({"version": "2.0.0", "metadata": {}, "artifacts": [], "deployments": [{
-            "network": "ckb_testnet", "transaction_hash": format!("0x{}", "63".repeat(32)),
-            "output_index": 0, "hash_type": "data", "code_hash": format!("0x{}", "64".repeat(32))
-        }]}),
-        201,
-    )
-    .await;
+    let published = publish(&app, &session, "2.0.0", 0x63, 201).await;
     responses.lock().unwrap().0 = StatusCode::OK;
     let release = published["id"].as_str().unwrap();
     let public = format!("/publishers/{member}/vellum");
@@ -177,6 +193,31 @@ pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     assert_eq!(fields.len(), public_keys.len());
     assert!(public_keys.iter().all(|key| fields.contains_key(*key)));
 
+    assert_eq!(selected["publication_claims_available"], true);
+    assert_eq!(selected["issue_publication_claims"], false);
+    publish(&app, &session, "2.0.1", 0x65, 201).await;
+    request(&app, "PUT", SETTINGS, &session, consent.clone(), 200).await;
+    let settings = request(&app, "GET", SETTINGS, &session, Value::Null, 200).await;
+    assert_eq!(settings["issue_publication_claims"], true);
+    responses.lock().unwrap().0 = StatusCode::SERVICE_UNAVAILABLE;
+    let issued = publish(&app, &session, "2.0.2", 0x66, 201).await;
+    let id = Uuid::parse_str(issued["id"].as_str().unwrap()).unwrap();
+    publish(&app, &session, "2.0.2", 0x67, 409).await;
+    let mut tx = db.begin().await.unwrap();
+    script_registry_server::vellum::issuance::enqueue(&mut tx, id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let receipts = sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT release_id, subject_did, status FROM vellum_release_claims",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(receipts, vec![(id, CHOSEN.to_owned(), "queued".to_owned())]);
+    #[cfg(feature = "vellum-issuer")]
+    issuer::check_issuance(&state, &client(&state), &session, id, &responses).await;
+    responses.lock().unwrap().0 = StatusCode::OK;
     let mut changed = lookup("123456", &[CHOSEN, FIRST]);
     changed["matches"][0]["reputation"] = json!(240);
     responses.lock().unwrap().1 = changed;
@@ -225,8 +266,17 @@ pub async fn check_profiles(mut state: AppState, owner: Uuid, member: Uuid) {
     .unwrap();
     assert_eq!(get(&public, 200).await["did"], CHOSEN);
 
+    request(&app, "PUT", SETTINGS, &session, consent, 200).await;
     server.abort();
     request(&app, "DELETE", SETTINGS, &session, Value::Null, 204).await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM publisher_identities WHERE vellum_consent IS NOT NULL)"
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    );
     get(&public, 404).await;
     get(&by_release, 404).await;
 }

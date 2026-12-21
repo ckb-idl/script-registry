@@ -1,0 +1,83 @@
+# Vellum publication receipts
+
+The registry can issue a public CKB Testnet Claim Cell to the publisher of each
+new release. This records who published a package version. It conveys no guarantee
+of authorship, deployment, script safety or usage. A receipt does not automatically
+change a Vellum score.
+
+Both the operator and the [publisher](API.md#optional-vellum-publisher-profiles)
+must opt in. Existing profiles default to display only. There is no backfill.
+
+## Operator setup
+
+Run the API once to apply migrations through `0007`. Keep the signing key outside
+the API, repository, logs and container images. Prepare a separate worker process
+with these environment variables.
+
+| Variable | Purpose |
+| --- | --- |
+| `VELLUM_RELEASE_CLAIMS` | Set to `true` on the worker and on each API instance that should offer issuance. |
+| `VELLUM_DATABASE_URL` | Private PostgreSQL connection to the same registry database. |
+| `VELLUM_CKB_RPC_URL` | Trusted CKB Testnet node with indexer and transaction RPC enabled. |
+| `VELLUM_ISSUER_DID` | Registry-controlled, live `did:ckb` issuer. |
+| `VELLUM_ISSUER_KEY_FILE` | Private file containing the controller’s 32-byte secp256k1 key as 64 hex characters. Use owner-only permissions on Unix. |
+| `VELLUM_DAILY_CLAIM_LIMIT` | Positive maximum number of new drafts signed per rolling 24 hours across the registry. Excess jobs wait. |
+
+Use a dedicated standard secp256k1 sighash wallet with plain CKB cells for
+capacity and fees. The recipient controls the claim output. The limit counts
+receipts, so budget for variable cell sizes and keep only the intended allowance
+in this wallet. The worker trusts the registry database and the configured RPC.
+Restrict access to both, including the signed bytes in the queue.
+
+From the repository root, with the worker environment already set, run
+
+```sh
+cargo run --manifest-path server/Cargo.toml --release --locked --features vellum-issuer --bin vellum-issuer
+```
+
+The worker uses `vellum-sdk` to resolve both DIDs, build and balance the claim,
+then the CKB SDK for signing and submission. It checks testnet genesis.
+Vellum supplies the public GitHub lookup. The registry owns the issuer DID,
+funding, transaction submission and monitoring.
+
+## Processing and recovery
+
+The release transaction queues a row in `vellum_release_claims` only for an
+active publisher with one GitHub identity and explicit consent. The worker
+rechecks the same identity, consent and current Vellum match. It never switches
+the recipient to a different DID. Publication makes no external requests.
+
+The `ckb-idl.release-published.v1` schema hash is
+`0xe6e38631218d79e597682399125f7205bdb5957ce7af211afd8c53884eac8789`.
+The payload includes only `release_id`, `namespace`, `package`, `version` and
+`published_at` in Unix seconds. The nonce is CKB_HASH of the UTF-8 string
+`ckb-idl.release-published.v1:<release-uuid>`. Each release has one queue row.
+
+Monitor using a restricted database connection.
+
+```sql
+SELECT release_id, status, attempts, retry_at, encode(tx_hash, 'hex') AS transaction
+FROM vellum_release_claims
+WHERE status <> 'committed'
+ORDER BY retry_at;
+```
+
+One signed transaction is in flight at a time. The worker persists it as
+`prepared` before submission, checks the hash on restart, and only resends the
+same bytes when the node reports an unknown transaction. It polls `submitted`
+transactions until commitment. Withdrawal of consent stops further sends.
+Stopping the worker pauses processing. Disabling the API flag stops new jobs.
+
+Transient failures retry with increasing delays. Rejection, twelve consecutive
+errors or 24 hours without confirmation stop processing that row. Inspect the
+stored hash on chain before any intervention, including for failed or cancelled
+jobs. A node may have received a transaction even if its response was lost.
+Never create a replacement for an uncertain submission. After fixing a lookup,
+wallet or node problem, only a failed row with a null transaction hash can safely
+be returned to `queued` with zero attempts and `retry_at = now()`.
+
+## Testing
+
+The feature-enabled [registry tests](../README.md#validation) use a disposable
+database and Redis, local Vellum and CKB servers, and an ephemeral key. They
+require no funded wallet or live network.

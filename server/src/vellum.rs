@@ -1,4 +1,7 @@
-//! Read-only GitHub identity discovery. A match is never a registry permission.
+//! GitHub identity discovery. A match is never a registry permission.
+pub mod issuance;
+#[cfg(feature = "vellum-issuer")]
+pub mod issuer;
 use std::{collections::HashSet, sync::LazyLock, time::Duration};
 
 use reqwest::{Client, StatusCode, redirect::Policy};

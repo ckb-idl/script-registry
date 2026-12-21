@@ -16,6 +16,8 @@ use crate::{
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct VellumChoices {
+    pub publication_claims_available: bool,
+    pub issue_publication_claims: bool,
     pub selected_did: Option<String>,
     pub matches: Vec<VellumProfile>,
 }
@@ -23,6 +25,9 @@ pub struct VellumChoices {
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SelectVellumProfile {
+    /// Authorize a permanent public receipt for each future release.
+    #[serde(default)]
+    pub issue_publication_claims: bool,
     pub did: String,
 }
 
@@ -30,12 +35,13 @@ pub struct SelectVellumProfile {
 struct Account {
     id: Uuid,
     provider_subject: String,
+    vellum_consent: Option<Uuid>,
     vellum_did: Option<String>,
 }
 
 async fn account(db: &PgPool, publisher: Uuid) -> HttpResult<Option<Account>> {
     let mut rows = sqlx::query_as::<_, Account>(
-        "SELECT i.id, i.provider_subject, i.vellum_did
+        "SELECT i.id, i.provider_subject, i.vellum_did, i.vellum_consent
          FROM publisher_identities i JOIN publishers p ON p.id = i.publisher_id
          WHERE i.publisher_id = $1 AND p.status = 'active' AND i.provider = 'github'
          LIMIT 2",
@@ -65,6 +71,8 @@ pub async fn choices(
     let identity = current_account(&state, &publisher).await?;
     let matches = state.vellum.profiles(&identity.provider_subject).await?;
     Ok(Json(VellumChoices {
+        publication_claims_available: state.vellum_claims_enabled,
+        issue_publication_claims: identity.vellum_consent.is_some(),
         selected_did: identity.vellum_did,
         matches,
     }))
@@ -77,6 +85,9 @@ pub async fn select_profile(
     publisher: AuthenticatedPublisher,
     Json(request): Json<SelectVellumProfile>,
 ) -> HttpResult<Json<VellumProfile>> {
+    if request.issue_publication_claims && !state.vellum_claims_enabled {
+        return Err(AppError::Conflict("Publication claims are disabled".into()));
+    }
     let mismatch = || AppError::UnprocessableEntity("Select a current GitHub match".into());
     if !valid_did(&request.did) {
         return Err(mismatch());
@@ -92,10 +103,14 @@ pub async fn select_profile(
 
     // Do not overwrite an unlink or a different selection made during the remote lookup.
     let updated = sqlx::query(
-        "UPDATE publisher_identities i SET vellum_did = $1
+        "UPDATE publisher_identities i SET vellum_did = $1,
+           vellum_consent = CASE WHEN NOT $6 THEN NULL
+             WHEN i.vellum_did = $1 AND i.vellum_consent IS NOT NULL THEN i.vellum_consent
+             ELSE gen_random_uuid() END
          FROM publishers p WHERE p.id = i.publisher_id AND p.status = 'active'
          AND i.id = $2 AND i.publisher_id = $3 AND i.provider = 'github'
          AND i.provider_subject = $4 AND i.vellum_did IS NOT DISTINCT FROM $5
+         AND i.vellum_consent IS NOT DISTINCT FROM $7
          AND NOT EXISTS (SELECT 1 FROM publisher_identities other
              WHERE other.publisher_id = i.publisher_id AND other.provider = 'github' AND other.id <> i.id)",
     )
@@ -104,6 +119,8 @@ pub async fn select_profile(
     .bind(publisher.publisher_id)
     .bind(identity.provider_subject)
     .bind(identity.vellum_did)
+    .bind(request.issue_publication_claims)
+    .bind(identity.vellum_consent)
     .execute(&state.db)
     .await?;
     if updated.rows_affected() != 1 {
@@ -120,7 +137,7 @@ pub async fn clear_profile(
     State(state): State<AppState>,
     publisher: AuthenticatedPublisher,
 ) -> HttpResult<StatusCode> {
-    sqlx::query("UPDATE publisher_identities SET vellum_did = NULL WHERE publisher_id = $1 AND vellum_did IS NOT NULL")
+    sqlx::query("UPDATE publisher_identities SET vellum_did = NULL, vellum_consent = NULL WHERE publisher_id = $1 AND vellum_did IS NOT NULL")
         .bind(publisher.publisher_id)
         .execute(&state.db)
         .await?;
