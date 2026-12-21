@@ -98,7 +98,20 @@ All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
 Deployment registrations return `registration_kind` as `publisher` for a namespace
 member or `community` for another authenticated publisher. Registration records
-are claims; they are not chain verification results.
+are publisher/community declarations; they are not themselves chain verification
+results. Public release reads expose a separate `deployment_registration` field
+(`none` or `registered`) and each deployment exposes independent inclusion,
+identity, liveness, and optional IDL-binding states. These states are derived
+from the latest immutable registry evidence claims, not from a package-wide
+verified flag.
+
+Each deployment verification response also includes `observed_at_unix_secs`,
+`checked_at_unix_secs`, and `freshness`. A deployment with no evidence remains
+`pending`; an RPC outage or expired observation is surfaced as `unavailable`
+with `freshness: stale` or `unknown`. A stale historical success is never
+presented as a current verified status. `idl_binding` is `not_applicable` when
+the release has no IDL and remains pending until the M2 IDL-binding verifier
+records evidence.
 
 Artifact content responses use the stored media type, an ETag equal to the
 digest, and `Content-Disposition: attachment`. The server verifies database
@@ -127,8 +140,9 @@ Repeat authentication-test steps 1–5 above, then stop before the logout reques
 Keep Swagger open in that same browser; it will include the HttpOnly session
 cookie automatically for the publication requests below.
 
-1. Register a local-only network declaration. M1 records a publisher's
-   declaration; this does not verify a real CKB network or deployment.
+1. Register a local-only network declaration. The registry records a publisher's
+   declaration; chain verification only becomes visible after a verifier records
+   evidence for that deployment.
 
    ```sh
    docker compose exec postgres psql -U registry -d script_registry -c \
@@ -198,8 +212,8 @@ cookie automatically for the publication requests below.
 - Namespace and package names must match `^[a-z][a-z0-9_]{0,63}$`.
 - Release versions use semantic versioning.
 - Deployment hashes and artifact digests are `0x`-prefixed, exact 32-byte hex
-  values. Artifact digests specifically use SHA-256; deployment hashes are
-  publisher declarations and are not independently verified in M1.
+  values. Artifact digests specifically use SHA-256; deployment code hashes use
+  the CKB selector's hash convention and are kept distinct from SHA-256.
 - A release must include exactly one executable attachment. Deployment
   declarations are optional; an IDL and binding manifest are optional too.
 - A release without deployments is labeled as having no deployment registered;
@@ -208,8 +222,10 @@ cookie automatically for the publication requests below.
   prove inclusion, executable identity, confirmations, or liveness.
 - `idl` and `binding_manifest` attachments must reference the matching,
   RFC 8785-canonicalized stored artifact. The database enforces this.
-- M1 stores deployment declarations. It does not verify transaction inclusion,
-  code identity, liveness, or an IDL binding; those are M2 responsibilities.
+- Public reads expose registration separately from verification. Verification
+  evidence includes transaction inclusion, confirmations, executable identity,
+  liveness, observation timestamps, and freshness. Registration alone never
+  implies any of those results.
 - Public namespace, package, release, artifact metadata, and exact-content
   retrieval endpoints are available without authentication. Their pagination
   and response schemas are documented in Swagger.

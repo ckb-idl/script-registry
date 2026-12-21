@@ -4,11 +4,16 @@ ALTER TABLE deployment_references
     ADD COLUMN registered_by_publisher_id UUID,
     ADD COLUMN registration_kind deployment_registration_kind;
 
+-- deployment_references are immutable after publication. This migration-only
+-- backfill is the one exception; the trigger is restored before the migration
+-- completes and no later write path receives this bypass.
+ALTER TABLE deployment_references DISABLE TRIGGER deployment_references_immutable;
 UPDATE deployment_references deployments
 SET registered_by_publisher_id = releases.published_by_publisher_id,
     registration_kind = 'publisher'
 FROM releases
 WHERE releases.id = deployments.release_id;
+ALTER TABLE deployment_references ENABLE TRIGGER deployment_references_immutable;
 
 ALTER TABLE deployment_references
     ADD CONSTRAINT deployment_references_registered_by_fk

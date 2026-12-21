@@ -1,7 +1,8 @@
 # M2 publication lifecycle and implementation plan
 
-Status: agreed design; Steps 1–5 are implemented on the current branch. Worker
-startup and public verification projections remain later integration work.
+Status: agreed design; Steps 1–6 are implemented on the current branch. Worker
+startup, historical reorg supersession, freshness scheduling, and IDL-binding
+verification remain later integration work.
 Reviewed against the local checkout on 2026-12-21. Checkboxes below represent
 implementation, not approval of the design. This document does not close an issue.
 
@@ -73,9 +74,13 @@ consumers should be able to reproduce them through their own node/RPC.
 - [ ] Add a deployment-to-release-executable relationship with same-release and
   executable-role enforcement. Preserve immutable deployment declarations.
 - [ ] Extend audit vocabulary for deployment registration as needed.
-- [ ] Handle existing rows explicitly: backfill only unambiguous executable
-  relationships. Report incompatible releases rather than fabricate artifacts or
-  delete history. On an empty database there is nothing to reconcile.
+- [x] Handle existing rows explicitly: pre-M2 releases without an executable are
+  marked `legacy_without_executable` and remain readable without fabricating
+  bytes or deleting history. Existing deployment references are backfilled only
+  when exactly one executable attachment is unambiguous; unresolved references
+  remain NULL and are excluded from current verification. An authorized,
+  audited reconciliation process may add a real immutable executable artifact
+  later, but no public route mutates the release or silently clears the marker.
 
 Pass condition: zero-deployment releases with one executable can commit; missing,
 multiple, wrong-kind, or cross-release executable associations cannot.
@@ -174,17 +179,17 @@ remain to be connected.
 
 ### 6. Expose registration and verification separately
 
-- [ ] Add a derived release-level `deployment_registration` field (`none` or
+- [x] Add a derived release-level `deployment_registration` field (`none` or
   `registered`). Keep `deployments: []` when no reference exists.
-- [ ] Expose per-deployment inclusion/confirmation, executable match, liveness,
+- [x] Expose per-deployment inclusion/confirmation, executable match, liveness,
   and optional IDL-binding/attestation results, with observation times and
   freshness. Replace the hard-coded M1 pending projection only when evidence
   is actually available.
-- [ ] Do not store one package-wide verified flag. Versions and deployments can
+- [x] Do not store one package-wide verified flag. Versions and deployments can
   have different outcomes; package summaries must make aggregation explicit.
-- [ ] Retain last successful historical evidence during outages while making
+- [x] Retain last successful historical evidence during outages while making
   current unavailable/stale status clear. Do not present stale success as current.
-- [ ] Document request/response schemas in OpenAPI and update `API.md` examples
+- [x] Document request/response schemas in OpenAPI and update `API.md` examples
   when the routes and behavior ship.
 
 ### 7. Integrate the author workflow (#15)
@@ -243,6 +248,15 @@ foundations, but those are not a running verification pipeline.
 | Check liveness and retain spent history without active presentation | Observer records live/dead/unknown independently; public freshness projection is still pending | Partial |
 | Explicit missing/pending/reorg/stale/RPC-failure handling | Pending, unavailable, failed, spent, and non-canonical-inclusion snapshots are explicit; historical supersession and freshness are still pending | Partial |
 | Test IDL/no-IDL deployments and document independent verification | M1 tests cover publication/public reads, not chain verification; consumer workflow still needs implementation evidence | Incomplete |
+
+### Step 6 — Public registration and verification projection
+
+The read handlers now derive `deployment_registration` from the existence of
+deployment declarations and project the latest registry claims per deployment.
+They expose independent inclusion, identity, liveness, and IDL-binding states,
+observation timestamps, and a freshness marker. No claim rows still render as
+pending, while stale verified observations are downgraded to unavailable for
+the current response and remain preserved in the immutable claim history.
 
 Relevant implementation: [configuration](../server/src/config.rs),
 [network bootstrap](../server/src/db/database.rs),

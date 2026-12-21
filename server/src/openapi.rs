@@ -20,7 +20,10 @@ use crate::handlers::{
 };
 use crate::{
     error::JsonError,
-    read::{DeploymentVerificationResponse, PageMetadata, VerificationState},
+    read::{
+        DeploymentRegistrationState, DeploymentVerificationResponse, PageMetadata,
+        VerificationFreshness, VerificationState,
+    },
 };
 
 struct CookieAuthAddon;
@@ -102,6 +105,8 @@ impl Modify for CookieAuthAddon {
             JsonError,
             PageMetadata,
             DeploymentVerificationResponse,
+            DeploymentRegistrationState,
+            VerificationFreshness,
             VerificationState,
         )
     ),

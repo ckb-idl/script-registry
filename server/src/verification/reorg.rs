@@ -120,6 +120,10 @@ pub fn detect(
 #[derive(Debug, Clone)]
 pub struct ReorgTransition {
     pub detection: ReorgDetection,
+    /// The last included block retained as the reorg anchor. This is kept
+    /// separate from `observation`: an inconclusive/unavailable fresh check
+    /// must not replace the anchor used by the next worker check.
+    pub reorg_anchor: Option<BlockObservation>,
     pub observation: DeploymentEvidence,
     pub supersede_previous: bool,
     pub reverify: bool,
@@ -142,6 +146,7 @@ pub fn transition(
     observation.validate()?;
     Ok(ReorgTransition {
         detection,
+        reorg_anchor: previous.observed_block.clone(),
         observation,
         supersede_previous,
         reverify,
@@ -224,6 +229,7 @@ mod tests {
                 ReorgDetection::Inconclusive { .. }
             ));
             assert_eq!(result.observation.state, ObservationState::Unavailable);
+            assert_eq!(result.reorg_anchor, previous.observed_block);
             assert!(!result.supersede_previous);
             assert!(result.reverify);
         }
@@ -234,6 +240,25 @@ mod tests {
                 reason: InconclusiveReason::TipBehindPreviousBlock
             }
         );
+    }
+
+    #[test]
+    fn an_inconclusive_check_keeps_the_anchor_for_a_later_same_height_reorg() {
+        let (previous, mut inconclusive) = observations();
+        set_inclusion(&mut inconclusive, None);
+        let unavailable =
+            transition(&previous, &inconclusive, &CanonicalLookup::Unavailable).unwrap();
+        assert_eq!(unavailable.reorg_anchor, previous.observed_block);
+        assert_eq!(unavailable.observation.observed_block, None);
+
+        let mut later = previous.clone();
+        later.observed_at_unix_secs = inconclusive.checked_at_unix_secs + 1;
+        later.checked_at_unix_secs = later.observed_at_unix_secs + 1;
+        set_inclusion(&mut later, Some(block(100, 5)));
+        let reorged =
+            transition(&previous, &later, &CanonicalLookup::Found(block(100, 5))).unwrap();
+        assert!(matches!(reorged.detection, ReorgDetection::Reorged { .. }));
+        assert_eq!(reorged.reorg_anchor, previous.observed_block);
     }
 
     #[test]

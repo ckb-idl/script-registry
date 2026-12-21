@@ -621,6 +621,32 @@ async fn m1_schema_enforces_publication_boundaries() {
         .fetch_one(&pool)
         .await
         .expect("find initial deployment");
+        let initial_release_id: Uuid =
+            sqlx::query_scalar("SELECT release_id FROM deployment_references WHERE id = $1")
+                .bind(initial_deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("find initial release");
+        for claim_type in [
+            "deployment_inclusion",
+            "deployment_identity",
+            "deployment_liveness",
+        ] {
+            sqlx::query(
+                "INSERT INTO verification_claims \
+                 (release_id, deployment_reference_id, claim_type, status, issuer, evidence) \
+                 VALUES ($1, $2, $3::verification_claim_type, 'verified', 'registry', $4)",
+            )
+            .bind(initial_release_id)
+            .bind(initial_deployment_id)
+            .bind(claim_type)
+            .bind(json!({
+                "checked_at_unix_secs": chrono::Utc::now().timestamp() as u64
+            }))
+            .execute(&pool)
+            .await
+            .expect("insert initial verification claim");
+        }
         let initial_job_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM verification_jobs WHERE deployment_reference_id = $1",
         )
@@ -901,6 +927,15 @@ async fn m1_schema_enforces_publication_boundaries() {
         assert_eq!(
             public_release["deployments"][0]["verification"]["idl_binding"],
             "not_applicable"
+        );
+        assert_eq!(public_release["deployment_registration"], "registered");
+        assert_eq!(
+            public_release["deployments"][0]["verification"]["status"],
+            "verified"
+        );
+        assert_eq!(
+            public_release["deployments"][0]["verification"]["freshness"],
+            "fresh"
         );
 
         let public_artifact = build_app(auth_state.clone())
