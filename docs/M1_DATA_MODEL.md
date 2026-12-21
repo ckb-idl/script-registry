@@ -1,5 +1,10 @@
 # M1 Publication-Core Data Model
 
+For the agreed successor lifecycle (required executable, optional deployments,
+and later deployment registration), see the
+[M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md). This document retains
+the M1/current schema rules until the forward migration is implemented.
+
 This document defines the PostgreSQL model for issue #7. M1 records
 authenticated publisher declarations and immutable release bytes. It does not
 infer chain truth, interface binding, source verification, or security quality.

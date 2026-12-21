@@ -1,0 +1,240 @@
+# M2 publication lifecycle and implementation plan
+
+Status: agreed design; backend correction and integration work remain outstanding.
+Reviewed against the local checkout on 2026-12-21. Checkboxes below represent
+implementation, not approval of the design. This document does not close an issue.
+
+## Purpose and decisions
+
+A package gives a script a discoverable identity. A release identifies immutable
+executable bytes and optional interface/documentation artifacts. A deployment
+registration declares where that executable exists on-chain. Verification records
+what the Registry subsequently observed about that declaration.
+
+- A package may exist with no releases.
+- Every published release must have exactly one executable attachment for this
+  initial model. Multiple executable variants require separate releases until a
+  deliberate variant model is designed.
+- IDL and binding manifest attachments remain optional. No-IDL scripts are
+  first-class releases, but they must still supply an executable.
+- A release may have zero, one, or multiple registered deployments. Publication
+  does not deploy a CKB transaction.
+- Release metadata and artifact attachments are frozen at publication. Later
+  deployment registrations and verification observations are separate records.
+- Each deployment explicitly references the executable attachment belonging to
+  its release. It cannot refer to an unrelated release or artifact kind.
+- No deployment means no chain-verification job. Upload validation currently
+  happens in the HTTP request; it is not a background upload job.
+- Legacy scripts use the same flow: obtain the existing deployed executable bytes
+  and publish them unchanged. Rebuilding, binding, and redeployment are unnecessary.
+- The absence of a registered deployment is not proof that a script is undeployed.
+  Use the label **No deployment registered**, not **Undeployed**.
+
+This supersedes the M1 requirement that every release declare a deployment and
+the previously discussed allowance for executable-free releases. The existing
+[API reference](API.md) and [M1 data model](M1_DATA_MODEL.md) describe the current
+implementation until the steps below are delivered.
+
+## Evidence and trust boundaries
+
+Keep these results independent:
+
+| Result | What it establishes | What it does not establish |
+| --- | --- | --- |
+| Artifact validation | Exact stored bytes, digest, size, and applicable format checks | On-chain existence or code safety |
+| Local bundle consistency | Uploaded executable, IDL, and manifest agree where binding is claimed | Deployment of those bytes |
+| Deployment inclusion/confirmations | A declared transaction/output was observed on the configured chain under the recorded confirmation policy | Permanent finality |
+| Executable match | Code-cell data matches the release's required executable artifact | Authorship, advertised behavior, or source-build correspondence |
+| Liveness | The output was live or spent at the recorded observation | An assurance it remains live indefinitely |
+| IDL binding | The deployed executable commits to the published IDL bytes | Correct implementation of the interface or a security audit |
+| Publisher attestation | An identified publisher asserts an interface relationship | Cryptographic binding |
+
+For `data`, `data1`, and `data2`, check the selector against the CKB data hash.
+For `type`, check the code cell's type-script hash against the selector, and
+separately compare its executable bytes with the release artifact. Record the
+observed data hash and outpoint in either case. The code cell's own lock-script
+`code_hash` is not the executable's identity. Artifact SHA-256 and CKB data hashes
+are different identifiers and must not be interchanged.
+
+A GitHub publisher identity does not prove original authorship or control of the
+deployment. All network checks are observations from the configured chain access;
+consumers should be able to reproduce them through their own node/RPC.
+
+## Implementation sequence
+
+### 1. Correct the schema and establish the executable relationship
+
+- [ ] Add a forward migration removing `releases_require_deployment_reference`
+  and its obsolete function; do not rewrite applied migrations.
+- [ ] Enforce exactly one `executable` attachment per published release. Combine
+  at-most-one uniqueness with a deferred required-attachment check so release and
+  attachment inserts can commit together. Retain artifact-kind compatibility.
+- [ ] Add a deployment-to-release-executable relationship with same-release and
+  executable-role enforcement. Preserve immutable deployment declarations.
+- [ ] Extend audit vocabulary for deployment registration as needed.
+- [ ] Handle existing rows explicitly: backfill only unambiguous executable
+  relationships. Report incompatible releases rather than fabricate artifacts or
+  delete history. On an empty database there is nothing to reconcile.
+
+Pass condition: zero-deployment releases with one executable can commit; missing,
+multiple, wrong-kind, or cross-release executable associations cannot.
+
+### 2. Correct publication admission and freeze the release artifacts
+
+- [ ] Allow `deployments` to be omitted or empty in `PublishReleaseRequest`.
+  Remove the handler's nonempty deployment-list check.
+- [ ] Require the one executable, with optional IDL/manifest/other attachments.
+  Preserve authorization, resource limits, exact-byte validation, audit
+  atomicity, and rejection of immutable-release mutations.
+- [ ] Validate a supplied binding manifest against the actual artifacts it names;
+  canonical manifest syntax alone is not proof of bundle consistency.
+- [ ] Keep bound IDL, manual/legacy interface attestation, and no-IDL paths
+  distinct. Do not require a binding trailer on every executable.
+- [ ] Do not offer later artifact attachment/replacement as part of deployment
+  registration. Different executable bytes require a new release.
+
+Pass condition: both IDL and no-IDL releases can be published before deployment;
+publication creates no chain claims and zero deployments create zero jobs.
+
+### 3. Add authenticated deployment registration
+
+Proposed endpoint, **not implemented**:
+
+```text
+POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments
+```
+
+- [ ] Accept network, transaction hash, output index, selector hash/type, and
+  the release executable attachment reference. Return a stable deployment ID.
+- [ ] Require active publisher identity and namespace owner/publisher permission,
+  preserving the existing in-flight revocation guarantees and archive policy.
+- [ ] Support multiple outpoints/networks for the same immutable executable.
+  Declare network support explicitly; M2 verification targets CKB testnet.
+- [ ] Define duplicate behavior: exact replay returns the existing registration
+  without new jobs/audits; conflicting declarations for the same release/network/
+  outpoint return `409`. Authorization still applies to replays.
+- [ ] Reuse this registration service for optional deployments supplied during
+  release publication, so there is one validation and scheduling path.
+
+Pass condition: authorized later registration works, unauthorized writes fail,
+and concurrent/replayed requests do not create duplicate registrations or jobs.
+
+### 4. Implement the durable job lifecycle (#12)
+
+- [ ] Persist jobs and attempt history in PostgreSQL, with deduplication keys,
+  scheduled times, leases, bounded concurrency, and lease recovery.
+- [ ] Insert registration, audit event, and initial job in one database
+  transaction. Rollback must leave neither an orphan job nor an unscheduled
+  committed registration.
+- [ ] Use ownership/fencing checks so an expired worker cannot publish stale
+  results after a replacement worker takes over.
+- [ ] Connect `verification/retry.rs` to persisted attempt counts and scheduling.
+  Polling is not a failed execution. Exhaustion leaves an unavailable result,
+  never a false assertion that the script is invalid.
+- [ ] Preserve failure details; support an explicit audited dead-letter requeue.
+- [ ] Run the worker independently of request handling and implement shutdown,
+  interruption recovery, and operational visibility.
+
+Pass condition: scheduling/recovery/exhaustion tests exercise real persisted
+jobs and multiple worker claims, not just pure policy functions.
+
+### 5. Implement bounded RPC access and deployment evidence (#12, #13)
+
+- [ ] Implement the RPC adapter with deadlines covering response reads, response
+  size limits, concurrency limits, and endpoint genesis validation before use.
+  Database/config agreement alone does not validate an RPC endpoint.
+- [ ] Resolve the transaction/output and establish a coherent canonical chain
+  view; calculate confirmations and compare executable identity/bytes.
+- [ ] Check liveness independently, including for no-IDL releases. Preserve
+  historical/spent records without presenting them as active deployments.
+- [ ] Persist claim evidence and attempt completion consistently. Record network,
+  transaction/output, executable artifact, observed block/tip, threshold,
+  observation time, and source identifier without endpoint secrets.
+- [ ] Wire in reorg detection and supersession; preserve old claims. Missing data
+  or an RPC outage alone must not be classified as a reorg or identity mismatch.
+- [ ] Schedule revalidation and define freshness/expiry. The recheck-depth setting
+  may prioritize recent observations; it must not imply old evidence stays fresh
+  forever or that deep reorgs are impossible.
+
+Pass condition: real adapter/worker integration produces inspectable evidence
+for IDL and no-IDL deployments, with explicit failure and freshness behavior.
+
+### 6. Expose registration and verification separately
+
+- [ ] Add a derived release-level `deployment_registration` field (`none` or
+  `registered`). Keep `deployments: []` when no reference exists.
+- [ ] Expose per-deployment inclusion/confirmation, executable match, liveness,
+  and optional IDL-binding/attestation results, with observation times and
+  freshness. Replace the hard-coded M1 pending projection only when evidence
+  is actually available.
+- [ ] Do not store one package-wide verified flag. Versions and deployments can
+  have different outcomes; package summaries must make aggregation explicit.
+- [ ] Retain last successful historical evidence during outages while making
+  current unavailable/stale status clear. Do not present stale success as current.
+- [ ] Document request/response schemas in OpenAPI and update `API.md` examples
+  when the routes and behavior ship.
+
+### 7. Integrate the author workflow (#15)
+
+- [ ] Define CLI authentication against the Registry and implement a publishing
+  command after the corrected HTTP contract is available.
+- [ ] Require an executable while allowing no IDL; reuse existing `bind`/`verify`
+  for bound bundles. Publishing must not implicitly bind or deploy anything.
+- [ ] Add registration of an already-deployed outpoint and verification-status
+  retrieval. Demonstrate publish-first and deploy-first workflows.
+- [ ] Keep an optional deployment helper as a separately scoped follow-up; it
+  must distinguish artifact selection, signing/submission, and registration.
+
+### 8. Complete regression tests, documentation, and evidence (#12–#16)
+
+- [ ] Update M1 fixtures that currently allow executable-free releases. Preserve
+  no-IDL coverage by supplying an executable without an IDL.
+- [ ] Test publication before deployment, later registration, no-IDL legacy
+  binaries, immutability, permissions, duplicates, and transactional failures.
+- [ ] Test worker interruption, expired leases, duplicate scheduling, bounded RPC
+  failures, retry exhaustion, stale observations, and reorg recovery.
+- [ ] Test data/type selector handling, byte matches/mismatches, pending/missing/
+  spent cells, confirmation progression, and no-IDL deployment verification.
+- [ ] Document consumer verification: download exact executable bytes; fetch the
+  referenced chain data using the correct network; reproduce selector and byte
+  checks; inspect confirmations/liveness; independently verify IDL binding when
+  present. Explain RPC trust and all unavailable/stale cases.
+- [ ] Link implementation PRs and passing integration evidence. Complete the
+  reference-script testnet demonstration and M2 report under #16.
+
+Local bundle validation and on-chain IDL binding/legacy attestation integrate with
+#14; they must not be represented as already delivered by this plan. Usage
+statistics and candidate discovery are separate work, not prerequisites silently
+added to #12/#13 here.
+
+## Current issue assessment
+
+Neither #12 nor #13 is ready for closure. The local checkout has useful policy
+foundations, but those are not a running verification pipeline.
+
+### #12 — Retryable verification worker and job lifecycle
+
+| Acceptance criterion | Current evidence | Status |
+| --- | --- | --- |
+| Persist jobs, leasing/concurrency, idempotency, retries, attempt history | Retry policy and job-state enums exist; no durable queue/leases/attempt storage or worker | Incomplete |
+| Configurable testnet RPC, bounded timeouts/resources | Configuration fields and database network bootstrap exist; `rpc.rs` is empty and limits are not enforced by an adapter | Partial |
+| Transient outages are retryable, not successful/permanently false | Pure retry classification and inconclusive reorg handling have tests; no worker/public projection integration | Partial |
+| Duplicate scheduling, interruption/recovery, exhaustion, stale evidence tests | Retry exhaustion is unit-tested; queue/recovery/freshness integration is absent | Partial |
+
+### #13 — Deployment evidence with or without IDL
+
+| Acceptance criterion | Current evidence | Status |
+| --- | --- | --- |
+| Resolve code cells and verify executable identity | No live RPC resolution or executable-to-deployment comparison | Incomplete |
+| Record outpoint/network/block/threshold/time evidence | Typed evidence and claim storage schema exist; no worker records chain observations | Partial |
+| Check liveness and retain spent history without active presentation | Liveness types exist; no live check or evidence projection | Incomplete |
+| Explicit missing/pending/reorg/stale/RPC-failure handling | Pure state, confirmation, reorg and retry contracts exist; end-to-end handling/freshness is absent | Partial |
+| Test IDL/no-IDL deployments and document independent verification | M1 tests cover publication/public reads, not chain verification; consumer workflow still needs implementation evidence | Incomplete |
+
+Relevant implementation: [configuration](../server/src/config.rs),
+[network bootstrap](../server/src/db/database.rs),
+[evidence and confirmation policy](../server/src/verification.rs),
+[reorg policy](../server/src/verification/reorg.rs),
+[retry policy](../server/src/verification/retry.rs),
+[RPC module](../server/src/rpc.rs), and
+[current public projection](../server/src/read.rs).

@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CkbNetworkConfig;
 
+pub mod reorg;
+pub mod retry;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationState {
@@ -116,6 +119,8 @@ pub enum EvidenceError {
     UnsupportedVersion,
     #[error("evidence has inconsistent confirmation fields")]
     InconsistentConfirmations,
+    #[error("observed block and tip have inconsistent hashes and heights")]
+    InconsistentBlockIdentity,
     #[error("check completion precedes observation time")]
     InvalidTimestamps,
 }
@@ -191,10 +196,16 @@ impl DeploymentEvidence {
             return Err(EvidenceError::InvalidTimestamps);
         }
         let assessment = match (&self.observed_block, &self.observed_tip) {
-            (Some(block), Some(tip)) => ConfirmationPolicy {
-                required: self.required_confirmations,
+            (Some(block), Some(tip)) => {
+                // Structural consistency only; this does not establish ancestry.
+                if (block.number == tip.number) != (block.hash == tip.hash) {
+                    return Err(EvidenceError::InconsistentBlockIdentity);
+                }
+                ConfirmationPolicy {
+                    required: self.required_confirmations,
+                }
+                .assess(Some(block.number), tip.number)?
             }
-            .assess(Some(block.number), tip.number)?,
             (None, _) => ConfirmationAssessment {
                 count: 0,
                 state: ObservationState::Pending,
@@ -262,7 +273,7 @@ mod tests {
         assert_eq!(policy.assess(Some(u64::MAX), u64::MAX).unwrap().count, 1);
     }
 
-    fn evidence() -> DeploymentEvidence {
+    pub(super) fn evidence() -> DeploymentEvidence {
         DeploymentEvidence {
             schema_version: 1,
             network: "ckb_testnet".into(),
@@ -339,6 +350,38 @@ mod tests {
             );
         }
         assert!(serde_json::from_value::<ObservationState>("verified".into()).is_err());
+    }
+
+    #[test]
+    fn block_and_tip_identity_must_be_consistent() {
+        for (tip_number, tip_hash, expected) in [
+            (100, Hash32([3; 32]), Ok(())),
+            (123, Hash32([4; 32]), Ok(())),
+            (
+                100,
+                Hash32([4; 32]),
+                Err(EvidenceError::InconsistentBlockIdentity),
+            ),
+            (
+                123,
+                Hash32([3; 32]),
+                Err(EvidenceError::InconsistentBlockIdentity),
+            ),
+        ] {
+            let mut observation = evidence();
+            observation.observed_tip = Some(BlockObservation {
+                hash: tip_hash,
+                number: tip_number,
+            });
+            // Keep the other fields valid so only block identity differs.
+            let assessment = ConfirmationPolicy::new(24)
+                .unwrap()
+                .assess(Some(100), tip_number)
+                .unwrap();
+            observation.confirmation_count = assessment.count;
+            observation.state = assessment.state;
+            assert_eq!(observation.validate(), expected);
+        }
     }
 
     #[test]

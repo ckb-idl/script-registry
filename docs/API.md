@@ -1,5 +1,10 @@
 # API reference and local authentication testing
 
+The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the agreed
+change to require an executable per release while allowing publication before
+deployment. That change and the later deployment-registration endpoint are not
+implemented yet; the API behavior documented below remains the current contract.
+
 ## Generated API documentation
 
 The registry publishes its generic API contract in two forms:
