@@ -32,10 +32,15 @@ struct Job {
 }
 
 impl Job {
+    fn known_unsent(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "prepared")
+    }
+
     fn stop_sending(&self) -> Outcome {
-        match self.status.as_str() {
-            "queued" | "prepared" => Outcome::Finished("cancelled"),
-            _ => Outcome::Reconcile,
+        if self.known_unsent() {
+            Outcome::Finished("cancelled")
+        } else {
+            Outcome::Reconcile
         }
     }
 
@@ -95,6 +100,9 @@ impl Issuer {
             match self.wallet.status(hash.clone()).await? {
                 Status::Committed => return Ok(Outcome::Finished("committed")),
                 Status::Rejected => return Ok(Outcome::Finished("failed")),
+                Status::Unknown if job.timed_out && job.known_unsent() => {
+                    return Ok(Outcome::Finished("failed"));
+                }
                 _ if job.timed_out || job.status == "reconciling" => return Ok(Outcome::Reconcile),
                 Status::Pending | Status::Proposed => return Ok(Outcome::Submitted),
                 Status::Unknown => {}
@@ -218,11 +226,13 @@ impl Issuer {
                      retry_at=now()+interval '15 seconds' * (1 << least(attempts,8)),
                      status=CASE
                          WHEN attempts < 11 THEN status
-                         WHEN signed_tx IS NOT NULL THEN 'reconciling'
-                         ELSE 'failed' END
+                         WHEN $2 THEN 'failed'
+                         ELSE 'reconciling' END,
+                     signed_tx=CASE WHEN attempts>=11 AND $2 THEN NULL ELSE signed_tx END
                      WHERE release_id=$1",
                 )
                 .bind(job.release_id)
+                .bind(job.known_unsent())
                 .execute(&mut *db)
                 .await?;
             }

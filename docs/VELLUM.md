@@ -70,12 +70,16 @@ send. From that point a lost response can mean the node has the transaction.
 A retry checks the hash and can only resend the original bytes while consent
 is current and the node reports the transaction as unknown.
 
-Withdrawal cancels unsent work. If a send may have occurred, the worker stops
-sending and keeps checking the hash. It also switches to `reconciling` after
-24 hours without confirmation or twelve consecutive errors on a signed job.
-This state survives restarts. It blocks new drafts and permits status checks
-only, even when the transaction disappears from the node’s view. The worker
-releases the reservation on confirmed commitment or rejection.
+Withdrawal cancels unsent work. A draft still in `prepared` has never been
+sent. If the node reports it as unknown after 24 hours, or the worker reaches
+twelve consecutive errors before submission, the worker marks the draft
+`failed`, clears its signed bytes and frees the wallet. The transaction hash
+remains available for inspection.
+
+Once a send may have occurred, withdrawal, the same timeout or retry exhaustion
+stops further sends and leaves the wallet reserved. The worker checks the hash
+in `reconciling` across restarts, even if the node loses sight of the transaction.
+Commitment or rejection releases the reservation.
 
 If a hash stays unknown, pause the worker and reconcile it against the chain
 and the wallet’s inputs. Keep the reservation until the transaction is known

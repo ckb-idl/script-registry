@@ -101,6 +101,45 @@ async fn assert_reserved(worker: &Issuer, db: &sqlx::PgPool, id: Uuid) {
     );
 }
 
+async fn check_unsent_drafts(
+    worker: &Issuer,
+    db: &sqlx::PgPool,
+    app: &Router,
+    session: &str,
+    node: &Mutex<Node>,
+) -> Uuid {
+    let before = node.lock().unwrap().submissions.len();
+    let expired = publish(app, session, "2.0.4-alpha", 0x6d, 201).await;
+    let expired = expired["id"].as_str().unwrap().parse().unwrap();
+    tick(worker, db, expired, "prepared").await;
+
+    let exhausted = publish(app, session, "2.0.4-beta", 0x6e, 201).await;
+    let exhausted = exhausted["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "UPDATE vellum_release_claims SET prepared_at=now()-interval '25 hours' WHERE release_id=$1",
+    )
+    .bind(expired)
+    .execute(db)
+    .await
+    .unwrap();
+    tick(worker, db, expired, "failed").await;
+    tick(worker, db, exhausted, "prepared").await;
+
+    let next = publish(app, session, "2.0.4", 0x69, 201).await;
+    let next = next["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE vellum_release_claims SET attempts=11 WHERE release_id=$1")
+        .bind(exhausted)
+        .execute(db)
+        .await
+        .unwrap();
+    node.lock().unwrap().wrong_network = true;
+    tick(worker, db, exhausted, "failed").await;
+    node.lock().unwrap().wrong_network = false;
+    tick(worker, db, next, "prepared").await;
+    assert_eq!(node.lock().unwrap().submissions.len(), before);
+    next
+}
+
 pub(super) async fn check_issuance(
     state: &AppState,
     app: &Router,
@@ -216,10 +255,8 @@ pub(super) async fn check_issuance(
     )
     .await;
     responses.lock().unwrap().1 = lookup("123456", &[FIRST, CHOSEN]);
-    let revoked = publish(app, session, "2.0.4", 0x69, 201).await;
-    let revoked = revoked["id"].as_str().unwrap().parse().unwrap();
-    tick(&worker, db, revoked, "prepared").await;
     node.lock().unwrap().status = "";
+    let revoked = check_unsent_drafts(&worker, db, app, session, &node).await;
     request(app, "DELETE", SETTINGS, session, Value::Null, 204).await;
     request(
         app,
