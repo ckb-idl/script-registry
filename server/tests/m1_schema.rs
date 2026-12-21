@@ -31,6 +31,9 @@ use script_registry_server::{
     state::AppState,
 };
 
+#[path = "support/vellum.rs"]
+mod vellum;
+
 fn test_database_url() -> Option<String> {
     let url = env::var("TEST_DATABASE_URL").ok()?;
     let parsed = reqwest::Url::parse(&url).expect("TEST_DATABASE_URL must be a PostgreSQL URL");
@@ -648,6 +651,13 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve non-member package request");
         assert_eq!(denied_package.status(), StatusCode::FORBIDDEN);
+
+        vellum::check_profiles(
+            auth_state.clone(),
+            publisher_id,
+            github_account.publisher_id,
+        )
+        .await;
 
         sqlx::query("UPDATE publishers SET status = 'disabled' WHERE id = $1")
             .bind(github_account.publisher_id)
