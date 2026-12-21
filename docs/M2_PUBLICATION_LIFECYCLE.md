@@ -98,7 +98,7 @@ publication creates no chain claims and zero deployments create zero jobs.
 
 ### 3. Add authenticated deployment registration
 
-Proposed endpoint, **not implemented**:
+Implemented endpoint:
 
 ```text
 POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments
@@ -106,18 +106,19 @@ POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments
 
 - [ ] Accept network, transaction hash, output index, selector hash/type, and
   the release executable attachment reference. Return a stable deployment ID.
-- [ ] Require active publisher identity and namespace owner/publisher permission,
-  preserving the existing in-flight revocation guarantees and archive policy.
+- [x] Require an active authenticated publisher. Namespace members are recorded
+  as `publisher`; other authenticated publishers are recorded as `community`.
 - [ ] Support multiple outpoints/networks for the same immutable executable.
   Declare network support explicitly; M2 verification targets CKB testnet.
-- [ ] Define duplicate behavior: exact replay returns the existing registration
+- [x] Define duplicate behavior: exact replay returns the existing registration
   without new jobs/audits; conflicting declarations for the same release/network/
   outpoint return `409`. Authorization still applies to replays.
-- [ ] Reuse this registration service for optional deployments supplied during
+- [x] Reuse this registration service for optional deployments supplied during
   release publication, so there is one validation and scheduling path.
 
-Pass condition: authorized later registration works, unauthorized writes fail,
-and concurrent/replayed requests do not create duplicate registrations or jobs.
+Pass condition: authenticated later registration works, registration kind is
+recorded, and concurrent/replayed requests do not create duplicate registrations.
+Job creation remains Step 4.
 
 ### 4. Implement the durable job lifecycle (#12)
 

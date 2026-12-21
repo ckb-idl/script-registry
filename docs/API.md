@@ -1,9 +1,9 @@
 # API reference and local authentication testing
 
-The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the agreed
-change to require an executable per release while allowing publication before
-deployment. That change and the later deployment-registration endpoint are not
-implemented yet; the API behavior documented below remains the current contract.
+The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the
+publication lifecycle. Releases require one executable artifact, while deployment
+references are optional. Deployment registration is available to namespace
+publishers and owners; worker verification remains an M2 follow-up.
 
 ## Generated API documentation
 
@@ -89,12 +89,16 @@ publishers may publish but cannot manage membership.
 | `DELETE /namespaces/{namespace}/members/{publisher_id}` | Owner | Revokes publisher membership; owners cannot be revoked through this route. |
 | `POST /namespaces/{namespace}/packages` | Owner or publisher | Creates a package coordinate. |
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
-| `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release, deployments, and optional attachments. |
+| `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release with one executable, optional IDL/other attachments, and optional deployment declarations. |
+| `POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments` | Authenticated publisher | Registers a publisher or community deployment claim for an existing release; exact replays return `200`. |
 | `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
 | `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
 
 All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
+Deployment registrations return `registration_kind` as `publisher` for a namespace
+member or `community` for another authenticated publisher. Registration records
+are claims; they are not chain verification results.
 
 Artifact content responses use the stored media type, an ETag equal to the
 digest, and `Content-Disposition: attachment`. The server verifies database
@@ -156,10 +160,10 @@ cookie automatically for the publication requests below.
 
    Expect `201`.
 
-4. Execute `POST /namespaces/demo_registry/artifacts`.
+4. Execute `POST /namespaces/demo_registry/artifacts` for the release executable.
 
-   Set `Content-Type: application/octet-stream`, set `X-Artifact-Kind: other`,
-   and submit a small raw body such as `local publication artifact`. The
+   Set `Content-Type: application/octet-stream`, set `X-Artifact-Kind: executable`,
+   and submit a small raw body such as `local publication executable`. The
    `X-Artifact-SHA256` header is optional for this demonstration. Copy the
    returned `sha256` value; it is the exact digest to attach to the release.
 
@@ -167,27 +171,18 @@ cookie automatically for the publication requests below.
    [Artifact Storage Policy](ARTIFACT_STORAGE.md).
 
 5. Execute `POST /namespaces/demo_registry/packages/demo_lock/releases`,
-   replacing `<artifact-sha256>` with the response from the previous step:
+   replacing `<executable-sha256>` with the response from the previous step:
 
    ```json
    {
      "version": "1.0.0",
      "summary": "First local release",
      "metadata": {},
-     "deployments": [
-       {
-         "network": "demo_net",
-         "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
-         "output_index": 0,
-         "hash_type": "data",
-         "code_hash": "0x2222222222222222222222222222222222222222222222222222222222222222"
-       }
-     ],
      "artifacts": [
        {
-         "sha256": "<artifact-sha256>",
-         "role": "other",
-         "filename": "demo.bin"
+         "sha256": "<executable-sha256>",
+         "role": "executable",
+         "filename": "demo_lock"
        }
      ]
    }
@@ -205,8 +200,12 @@ cookie automatically for the publication requests below.
 - Deployment hashes and artifact digests are `0x`-prefixed, exact 32-byte hex
   values. Artifact digests specifically use SHA-256; deployment hashes are
   publisher declarations and are not independently verified in M1.
-- A release must include at least one deployment declaration. Artifact
-  attachments are optional; an IDL and binding manifest are optional too.
+- A release must include exactly one executable attachment. Deployment
+  declarations are optional; an IDL and binding manifest are optional too.
+- A release without deployments is labeled as having no deployment registered;
+  it does not create chain-verification work. Deployment registration after
+  publication creates an immutable deployment declaration; it does not itself
+  prove inclusion, executable identity, confirmations, or liveness.
 - `idl` and `binding_manifest` attachments must reference the matching,
   RFC 8785-canonicalized stored artifact. The database enforces this.
 - M1 stores deployment declarations. It does not verify transaction inclusion,

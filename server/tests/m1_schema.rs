@@ -609,6 +609,189 @@ async fn m1_schema_enforces_publication_boundaries() {
             .expect("serve release request");
         assert_eq!(published_release.status(), StatusCode::CREATED);
 
+        let no_deployment_release = json!({
+            "version": "1.0.2",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }]
+        });
+        let no_deployment_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(no_deployment_release.to_string()))
+                    .expect("build no-deployment release request"),
+            )
+            .await
+            .expect("serve no-deployment release request");
+        assert_eq!(no_deployment_response.status(), StatusCode::CREATED);
+
+        let deployment_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "66".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "77".repeat(32))
+        });
+        let registered_deployment = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(deployment_registration.to_string()))
+                    .expect("build deployment registration"),
+            )
+            .await
+            .expect("serve deployment registration");
+        assert_eq!(registered_deployment.status(), StatusCode::CREATED);
+        let registered_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(registered_deployment.into_body(), usize::MAX)
+                .await
+                .expect("read registered deployment"),
+        )
+        .expect("decode registered deployment");
+        let registered_id = registered_body["id"].clone();
+
+        let replayed_deployment = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(deployment_registration.to_string()))
+                    .expect("build replayed deployment registration"),
+            )
+            .await
+            .expect("serve replayed deployment registration");
+        assert_eq!(replayed_deployment.status(), StatusCode::OK);
+        let replayed_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(replayed_deployment.into_body(), usize::MAX)
+                .await
+                .expect("read replayed deployment"),
+        )
+        .expect("decode replayed deployment");
+        assert_eq!(replayed_body["id"], registered_id);
+
+        let conflicting_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "66".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "88".repeat(32))
+        });
+        let conflicting_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(conflicting_registration.to_string()))
+                    .expect("build conflicting deployment registration"),
+            )
+            .await
+            .expect("serve conflicting deployment registration");
+        assert_eq!(conflicting_response.status(), StatusCode::CONFLICT);
+
+        let community_release = json!({
+            "version": "1.0.4",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }]
+        });
+        let community_release_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(community_release.to_string()))
+                    .expect("build community release request"),
+            )
+            .await
+            .expect("serve community release request");
+        assert_eq!(community_release_response.status(), StatusCode::CREATED);
+        let community_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "99".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "aa".repeat(32))
+        });
+        let community_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.4/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={active_session}"))
+                    .body(Body::from(community_registration.to_string()))
+                    .expect("build community deployment registration"),
+            )
+            .await
+            .expect("serve community deployment registration");
+        assert_eq!(community_response.status(), StatusCode::CREATED);
+        let community_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(community_response.into_body(), usize::MAX)
+                .await
+                .expect("read community registration"),
+        )
+        .expect("decode community registration");
+        assert_eq!(community_body["registration_kind"], "community");
+        assert_eq!(
+            community_body["registered_by_publisher_id"],
+            github_account.publisher_id.to_string()
+        );
+
+        let missing_executable_release = json!({
+            "version": "1.0.3",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": uploaded_sha256,
+                "role": "other",
+                "filename": "artifact.bin"
+            }]
+        });
+        let missing_executable_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(missing_executable_release.to_string()))
+                    .expect("build missing-executable release request"),
+            )
+            .await
+            .expect("serve missing-executable release request");
+        assert_eq!(
+            missing_executable_response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
         let public_release = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -741,7 +924,51 @@ async fn m1_schema_enforces_publication_boundaries() {
         )
         .expect("decode second page");
         assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
-        assert!(second["page"]["next_cursor"].is_null());
+        let second_cursor = second["page"]["next_cursor"]
+            .as_str()
+            .expect("second page cursor");
+        let third = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={second_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build third page"),
+            )
+            .await
+            .expect("serve third page");
+        let third: serde_json::Value = serde_json::from_slice(
+            &to_bytes(third.into_body(), usize::MAX)
+                .await
+                .expect("read third page"),
+        )
+        .expect("decode third page");
+        assert_ne!(second["items"][0]["id"], third["items"][0]["id"]);
+        let third_cursor = third["page"]["next_cursor"]
+            .as_str()
+            .expect("third page cursor");
+        let fourth = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={third_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build fourth page"),
+            )
+            .await
+            .expect("serve fourth page");
+        let fourth: serde_json::Value = serde_json::from_slice(
+            &to_bytes(fourth.into_body(), usize::MAX)
+                .await
+                .expect("read fourth page"),
+        )
+        .expect("decode fourth page");
+        assert_ne!(third["items"][0]["id"], fourth["items"][0]["id"]);
+        assert!(fourth["page"]["next_cursor"].is_null());
         let bad_limit = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
