@@ -405,6 +405,13 @@ pub async fn publish_release(
     .await?;
     let release_id: Uuid = sqlx::query_scalar("INSERT INTO releases (package_id, published_by_publisher_id, normalized_version, summary, release_notes, metadata) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
         .bind(package_id).bind(publisher.publisher_id).bind(&version).bind(&summary).bind(&release_notes).bind(&request.metadata).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
+    for attachment in &request.artifacts {
+        let digest = sha256_bytes("artifact sha256", &attachment.sha256)?;
+        let role = parse_artifact_role(&attachment.role)?;
+        validate_filename(&attachment.filename)?;
+        sqlx::query("INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, $3::artifact_role, $4)")
+            .bind(release_id).bind(digest.to_vec()).bind(role).bind(&attachment.filename).execute(&mut *transaction).await.map_err(AppError::from)?;
+    }
     for deployment in &request.deployments {
         let network = normalized_identifier("network", &deployment.network)?;
         let network_id: Uuid = sqlx::query_scalar("SELECT id FROM networks WHERE slug = $1")
@@ -420,13 +427,6 @@ pub async fn publish_release(
         let hash_type = parse_hash_type(&deployment.hash_type)?;
         sqlx::query("INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, $5::ckb_hash_type, $6)")
             .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).execute(&mut *transaction).await.map_err(AppError::from)?;
-    }
-    for attachment in &request.artifacts {
-        let digest = sha256_bytes("artifact sha256", &attachment.sha256)?;
-        let role = parse_artifact_role(&attachment.role)?;
-        validate_filename(&attachment.filename)?;
-        sqlx::query("INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, $3::artifact_role, $4)")
-            .bind(release_id).bind(digest.to_vec()).bind(role).bind(&attachment.filename).execute(&mut *transaction).await.map_err(AppError::from)?;
     }
     let coordinate = format!("{}/{}@{}", namespace.normalized_name, package_name, version);
     record_audit(

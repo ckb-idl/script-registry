@@ -290,6 +290,15 @@ async fn m1_schema_enforces_publication_boundaries() {
     .execute(&mut *transaction)
     .await
     .expect("insert network");
+    let executable_hash = vec![0x66_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&executable_hash)
+    .bind(artifact_storage_key(&executable_hash))
+    .execute(&mut *transaction)
+    .await
+    .expect("insert executable artifact");
     sqlx::query(
         "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, $4)",
     )
@@ -300,6 +309,14 @@ async fn m1_schema_enforces_publication_boundaries() {
     .execute(&mut *transaction)
     .await
     .expect("insert release");
+    sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', 'simple_lock')",
+    )
+    .bind(release_id)
+    .bind(&executable_hash)
+    .execute(&mut *transaction)
+    .await
+    .expect("attach executable artifact");
     sqlx::query(
         "INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, 'data', $5)",
     )
@@ -519,6 +536,25 @@ async fn m1_schema_enforces_publication_boundaries() {
             .expect("serve package request");
         assert_eq!(created_package.status(), StatusCode::CREATED);
 
+        let executable_bytes = b"publication executable";
+        let executable_sha256 = format!("0x{}", hex::encode(Sha256::digest(executable_bytes)));
+        let uploaded_executable = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/artifacts")
+                    .header("content-type", "application/octet-stream")
+                    .header("x-artifact-kind", "executable")
+                    .header("x-artifact-sha256", &executable_sha256)
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(executable_bytes.to_vec()))
+                    .expect("build executable upload"),
+            )
+            .await
+            .expect("serve executable upload");
+        assert_eq!(uploaded_executable.status(), StatusCode::CREATED);
+
         let uploaded_bytes = b"publication endpoint artifact";
         let uploaded_sha256 = format!("0x{}", hex::encode(Sha256::digest(uploaded_bytes)));
         let uploaded_artifact = build_app(auth_state.clone())
@@ -549,6 +585,10 @@ async fn m1_schema_enforces_publication_boundaries() {
                 "code_hash": format!("0x{}", "22".repeat(32))
             }],
             "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }, {
                 "sha256": uploaded_sha256,
                 "role": "other",
                 "filename": "artifact.bin"
@@ -639,7 +679,7 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve IDL upload");
         assert_eq!(idl_upload.status(), StatusCode::CREATED);
-        let idl_release = json!({"version":"1.0.1","metadata":{},"deployments":[{"network":"ckb_testnet","transaction_hash":format!("0x{}", "44".repeat(32)),"output_index":0,"hash_type":"data","code_hash":format!("0x{}", "55".repeat(32))}],"artifacts":[{"sha256":idl_sha256,"role":"idl","filename":"idl.json"}]});
+        let idl_release = json!({"version":"1.0.1","metadata":{},"deployments":[{"network":"ckb_testnet","transaction_hash":format!("0x{}", "44".repeat(32)),"output_index":0,"hash_type":"data","code_hash":format!("0x{}", "55".repeat(32))}],"artifacts":[{"sha256":executable_sha256,"role":"executable","filename":"simple_lock"},{"sha256":idl_sha256,"role":"idl","filename":"idl.json"}]});
         let idl_published = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -884,27 +924,130 @@ async fn m1_schema_enforces_publication_boundaries() {
         "moving an owner must still preserve an owner for the old namespace"
     );
 
+    let no_deployment_artifact = vec![0x67_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&no_deployment_artifact)
+    .bind(artifact_storage_key(&no_deployment_artifact))
+    .execute(&pool)
+    .await
+    .expect("insert no-deployment executable artifact");
+    let no_deployment_release_id = Uuid::new_v4();
     let mut transaction = pool.begin().await.expect("begin no-deployment transaction");
     sqlx::query(
-        "INSERT INTO releases (package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, '0.2.0')",
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.2.0')",
     )
+    .bind(no_deployment_release_id)
     .bind(package_id)
     .bind(publisher_id)
     .execute(&mut *transaction)
     .await
     .expect("insert release without deployment");
-    assert!(
-        transaction.commit().await.is_err(),
-        "a release without a deployment reference must fail at commit"
-    );
-    let rolled_back_release: i64 = sqlx::query_scalar(
+    sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', 'legacy_lock')",
+    )
+    .bind(no_deployment_release_id)
+    .bind(&no_deployment_artifact)
+    .execute(&mut *transaction)
+    .await
+    .expect("attach no-deployment executable");
+    transaction
+        .commit()
+        .await
+        .expect("release without deployment is valid when executable exists");
+    let persisted_release: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM releases WHERE package_id = $1 AND normalized_version = '0.2.0'",
     )
     .bind(package_id)
     .fetch_one(&pool)
     .await
-    .expect("check rollback");
-    assert_eq!(rolled_back_release, 0, "failed publication must roll back");
+    .expect("check no-deployment release");
+    assert_eq!(persisted_release, 1, "release without deployment persists");
+
+    let missing_release_id = Uuid::new_v4();
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("begin missing-executable transaction");
+    sqlx::query(
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.3.0')",
+    )
+    .bind(missing_release_id)
+    .bind(package_id)
+    .bind(publisher_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("insert release missing executable");
+    assert!(
+        transaction.commit().await.is_err(),
+        "a release without an executable must fail at commit"
+    );
+
+    let second_executable_hash = vec![0x68_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&second_executable_hash)
+    .bind(artifact_storage_key(&second_executable_hash))
+    .execute(&pool)
+    .await
+    .expect("insert second executable artifact");
+    let multiple_release_id = Uuid::new_v4();
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("begin multiple-executable transaction");
+    sqlx::query(
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.4.0')",
+    )
+    .bind(multiple_release_id)
+    .bind(package_id)
+    .bind(publisher_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("insert release with multiple executables");
+    for (hash, filename) in [
+        (&executable_hash, "first"),
+        (&second_executable_hash, "second"),
+    ] {
+        sqlx::query(
+            "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', $3)",
+        )
+        .bind(multiple_release_id)
+        .bind(hash)
+        .bind(filename)
+        .execute(&mut *transaction)
+        .await
+        .expect("attach executable artifact");
+    }
+    assert!(
+        transaction.commit().await.is_err(),
+        "a release with multiple executables must fail at commit"
+    );
+
+    let executable_artifact_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM release_artifacts WHERE release_id = $1 AND role = 'executable'",
+    )
+    .bind(release_id)
+    .fetch_one(&pool)
+    .await
+    .expect("find primary executable attachment");
+    let cross_release_deployment = sqlx::query(
+        "INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash, executable_artifact_id) VALUES ($1, $2, $3, 99, 'data', $4, $5)",
+    )
+    .bind(no_deployment_release_id)
+    .bind(network_id)
+    .bind(vec![0x12_u8; 32])
+    .bind(vec![0x13_u8; 32])
+    .bind(executable_artifact_id)
+    .execute(&pool)
+    .await
+    .expect_err("deployment cannot reference another release's executable");
+    let Error::Database(cross_release_error) = cross_release_deployment else {
+        panic!("expected a database error for cross-release executable");
+    };
+    assert_eq!(cross_release_error.code().as_deref(), Some("23514"));
 
     let artifact_hash = vec![0x44_u8; 32];
     sqlx::query(
