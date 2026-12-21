@@ -1,8 +1,8 @@
 //! Durable verification-job scheduling and lease lifecycle.
 //!
-//! This module deliberately does not perform RPC verification. Step 5 supplies
-//! the processor. Jobs are still persisted and claimed independently of HTTP
-//! requests, so a later worker can safely resume after interruption.
+//! This module keeps RPC observation separate from scheduling. A worker claims
+//! a job, calls the bounded RPC observer, then uses `complete_with_evidence` to
+//! persist immutable claim snapshots and completion under the same lease.
 
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::error::{AppError, HttpResult};
+use crate::verification::{CellStatus, DeploymentEvidence, ObservationState};
 
 #[derive(Debug, Clone, FromRow)]
 pub struct VerificationJob {
@@ -247,6 +248,207 @@ pub async fn complete(pool: &PgPool, lease: &JobLease, outcome: JobOutcome) -> H
     transaction.commit().await.map_err(AppError::from)
 }
 
+/// Atomically records the inclusion, identity, and liveness snapshots produced
+/// by the RPC observer and applies the supplied job outcome. A stale lease
+/// cannot insert claims or mutate scheduling state.
+pub async fn complete_with_evidence(
+    pool: &PgPool,
+    lease: &JobLease,
+    evidence: &DeploymentEvidence,
+    outcome: JobOutcome,
+) -> HttpResult<()> {
+    let evidence_json = serde_json::to_value(evidence)
+        .map_err(|error| AppError::InternalServerError(error.to_string()))?;
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let deployment_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT deployment_reference_id FROM verification_jobs \
+         WHERE id = $1 AND state = 'running'::verification_job_state AND lease_token = $2 \
+         FOR UPDATE",
+    )
+    .bind(lease.job.id)
+    .bind(lease.lease_token)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?
+    .ok_or(JobError::StaleLease)?;
+    if deployment_id != lease.job.deployment_reference_id {
+        return Err(JobError::StaleLease.into());
+    }
+    let release_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT release_id FROM deployment_references WHERE id = $1")
+            .bind(deployment_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(AppError::from)?;
+
+    let (job_state, attempt_state, available_at, code, message, completed) = match outcome {
+        JobOutcome::Succeeded => ("succeeded", "succeeded", None, None, None, true),
+        JobOutcome::Poll { available_at, code } => (
+            "queued",
+            "poll_wait",
+            Some(available_at),
+            Some(code),
+            None,
+            false,
+        ),
+        JobOutcome::Retry {
+            available_at,
+            code,
+            message,
+        } => (
+            "retry_wait",
+            "retry_wait",
+            Some(available_at),
+            Some(code),
+            Some(message),
+            false,
+        ),
+        JobOutcome::Failed { code, message } => {
+            ("failed", "failed", None, Some(code), Some(message), true)
+        }
+        JobOutcome::DeadLetter { code, message } => (
+            "dead_letter",
+            "dead_letter",
+            None,
+            Some(code),
+            Some(message),
+            true,
+        ),
+    };
+
+    for (claim_type, status) in claim_statuses(evidence) {
+        sqlx::query(
+            "INSERT INTO verification_claims \
+             (release_id, deployment_reference_id, claim_type, status, issuer, evidence, observed_at) \
+             VALUES ($1, $2, $3::verification_claim_type, $4::verification_claim_status, 'registry', $5, to_timestamp($6::double precision))",
+        )
+        .bind(release_id)
+        .bind(deployment_id)
+        .bind(claim_type)
+        .bind(status)
+        .bind(&evidence_json)
+        .bind(i64::try_from(evidence.observed_at_unix_secs).unwrap_or(i64::MAX))
+        .execute(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+    }
+    sqlx::query(
+        "INSERT INTO audit_events (action, subject_type, subject_ref, metadata) \
+         VALUES ('verification_claim_recorded', 'deployment_reference', $1, $2)",
+    )
+    .bind(deployment_id.to_string())
+    .bind(&evidence_json)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+
+    let updated = sqlx::query(
+        "UPDATE verification_jobs SET state = $1::verification_job_state, \
+         available_at = COALESCE($2, available_at), \
+         failed_attempts = failed_attempts + CASE WHEN $3::verification_attempt_state IN ('retry_wait', 'dead_letter') THEN 1 ELSE 0 END, \
+         last_error_code = $4, last_error_message = $5, worker_id = NULL, \
+         lease_token = NULL, lease_expires_at = NULL, \
+         completed_at = CASE WHEN $6 THEN now() ELSE NULL END, updated_at = now() \
+         WHERE id = $7 AND state = 'running'::verification_job_state AND lease_token = $8",
+    )
+    .bind(job_state)
+    .bind(available_at)
+    .bind(attempt_state)
+    .bind(code.as_deref())
+    .bind(message.as_deref())
+    .bind(completed)
+    .bind(lease.job.id)
+    .bind(lease.lease_token)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(JobError::StaleLease.into());
+    }
+    sqlx::query(
+        "UPDATE verification_job_attempts SET state = $1::verification_attempt_state, \
+         finished_at = now(), outcome_code = $2, error_message = $3 \
+         WHERE job_id = $4 AND attempt_number = $5 AND state = 'running'::verification_attempt_state",
+    )
+    .bind(attempt_state)
+    .bind(code.as_deref())
+    .bind(message.as_deref())
+    .bind(lease.job.id)
+    .bind(lease.attempt_number)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    transaction.commit().await.map_err(AppError::from)
+}
+
+/// Convert an observation into the scheduling outcome that should accompany
+/// its atomic evidence write. Pending, unavailable, and reorg views remain
+/// eligible for another observation; terminal views finish the attempt.
+pub fn outcome_for_evidence(
+    evidence: &DeploymentEvidence,
+    available_at: DateTime<Utc>,
+) -> JobOutcome {
+    match evidence.state {
+        ObservationState::Pending => JobOutcome::Poll {
+            available_at,
+            code: evidence
+                .failure
+                .as_ref()
+                .map(|failure| failure.code.clone())
+                .unwrap_or_else(|| "pending".into()),
+        },
+        ObservationState::Unavailable | ObservationState::Reorged => JobOutcome::Retry {
+            available_at,
+            code: evidence
+                .failure
+                .as_ref()
+                .map(|failure| failure.code.clone())
+                .unwrap_or_else(|| "observation_unavailable".into()),
+            message: evidence
+                .failure
+                .as_ref()
+                .map(|failure| failure.message.clone())
+                .unwrap_or_else(|| "observation must be retried".into()),
+        },
+        ObservationState::Included
+        | ObservationState::Confirmed
+        | ObservationState::Spent
+        | ObservationState::Failed => JobOutcome::Succeeded,
+    }
+}
+
+fn claim_statuses(evidence: &DeploymentEvidence) -> [(&'static str, &'static str); 3] {
+    let inclusion = match evidence.state {
+        ObservationState::Included | ObservationState::Confirmed | ObservationState::Spent => {
+            "verified"
+        }
+        ObservationState::Failed | ObservationState::Reorged => "failed",
+        ObservationState::Pending | ObservationState::Unavailable => "unavailable",
+    };
+    let identity = if evidence.failure.as_ref().is_some_and(|failure| {
+        matches!(
+            failure.code.as_str(),
+            "executable_mismatch" | "script_identity_mismatch"
+        )
+    }) {
+        "failed"
+    } else if evidence.observed_code_hash.is_some() {
+        "verified"
+    } else {
+        "unavailable"
+    };
+    let liveness = match evidence.cell_status {
+        Some(CellStatus::Live) => "verified",
+        Some(CellStatus::Dead) => "failed",
+        Some(CellStatus::Unknown) | None => "unavailable",
+    };
+    [
+        ("deployment_inclusion", inclusion),
+        ("deployment_identity", identity),
+        ("deployment_liveness", liveness),
+    ]
+}
+
 /// Explicit operator recovery for exhausted jobs. A future admin endpoint can
 /// add authorization and audit around this primitive.
 pub async fn requeue_dead_letter(pool: &PgPool, job_id: Uuid) -> HttpResult<()> {
@@ -266,4 +468,80 @@ pub async fn requeue_dead_letter(pool: &PgPool, job_id: Uuid) -> HttpResult<()> 
         return Err(JobError::NotDeadLetter.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    fn evidence(
+        state: ObservationState,
+        cell_status: Option<CellStatus>,
+        failure: Option<&str>,
+    ) -> DeploymentEvidence {
+        DeploymentEvidence {
+            schema_version: 1,
+            network: "ckb_testnet".into(),
+            network_genesis_hash: crate::verification::Hash32([1; 32]),
+            transaction_hash: crate::verification::Hash32([2; 32]),
+            output_index: 0,
+            executable_artifact_sha256: crate::verification::Hash32([9; 32]),
+            state,
+            observed_block: None,
+            observed_tip: None,
+            confirmation_count: 0,
+            required_confirmations: NonZeroU64::new(1).unwrap(),
+            observed_code_hash: failure
+                .is_none()
+                .then_some(crate::verification::Hash32([3; 32])),
+            observed_hash_type: None,
+            cell_status,
+            spent_by_transaction_hash: None,
+            observed_at_unix_secs: 1,
+            checked_at_unix_secs: 1,
+            rpc_endpoint_identifier: "test".into(),
+            worker_version: "test".into(),
+            failure: failure.map(|code| crate::verification::VerificationFailure {
+                code: code.into(),
+                message: "test".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn claim_statuses_keep_liveness_independent_from_inclusion() {
+        assert_eq!(
+            claim_statuses(&evidence(
+                ObservationState::Confirmed,
+                Some(CellStatus::Live),
+                None
+            )),
+            [
+                ("deployment_inclusion", "verified"),
+                ("deployment_identity", "verified"),
+                ("deployment_liveness", "verified"),
+            ]
+        );
+        assert_eq!(
+            claim_statuses(&evidence(
+                ObservationState::Spent,
+                Some(CellStatus::Dead),
+                None
+            )),
+            [
+                ("deployment_inclusion", "verified"),
+                ("deployment_identity", "verified"),
+                ("deployment_liveness", "failed"),
+            ]
+        );
+        assert_eq!(
+            claim_statuses(&evidence(
+                ObservationState::Failed,
+                Some(CellStatus::Live),
+                Some("executable_mismatch")
+            ),)[1],
+            ("deployment_identity", "failed")
+        );
+    }
 }

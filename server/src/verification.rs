@@ -87,6 +87,10 @@ pub struct DeploymentEvidence {
     pub network_genesis_hash: Hash32,
     pub transaction_hash: Hash32,
     pub output_index: u32,
+    /// SHA-256 digest of the immutable executable artifact selected by the
+    /// deployment registration. This is intentionally distinct from CKB's
+    /// selector/code hash below.
+    pub executable_artifact_sha256: Hash32,
     pub state: ObservationState,
     pub observed_block: Option<BlockObservation>,
     pub observed_tip: Option<BlockObservation>,
@@ -280,6 +284,7 @@ mod tests {
             network_genesis_hash: Hash32([1; 32]),
             transaction_hash: Hash32([2; 32]),
             output_index: 0,
+            executable_artifact_sha256: Hash32([9; 32]),
             state: ObservationState::Confirmed,
             observed_block: Some(BlockObservation {
                 hash: Hash32([3; 32]),

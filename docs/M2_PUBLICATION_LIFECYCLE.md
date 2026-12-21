@@ -1,6 +1,7 @@
 # M2 publication lifecycle and implementation plan
 
-Status: agreed design; backend correction and integration work remain outstanding.
+Status: agreed design; Steps 1–5 are implemented on the current branch. Worker
+startup and public verification projections remain later integration work.
 Reviewed against the local checkout on 2026-12-21. Checkboxes below represent
 implementation, not approval of the design. This document does not close an issue.
 
@@ -147,24 +148,29 @@ jobs and multiple worker claims, not just pure policy functions.
 
 ### 5. Implement bounded RPC access and deployment evidence (#12, #13)
 
-- [ ] Implement the RPC adapter with deadlines covering response reads, response
+- [x] Implement the RPC adapter with deadlines covering response reads, response
   size limits, concurrency limits, and endpoint genesis validation before use.
   Database/config agreement alone does not validate an RPC endpoint.
-- [ ] Resolve the transaction/output and establish a coherent canonical chain
+- [x] Resolve the transaction/output and establish a coherent canonical chain
   view; calculate confirmations and compare executable identity/bytes.
-- [ ] Check liveness independently, including for no-IDL releases. Preserve
+- [x] Check liveness independently, including for no-IDL releases. Preserve
   historical/spent records without presenting them as active deployments.
-- [ ] Persist claim evidence and attempt completion consistently. Record network,
+- [x] Persist claim evidence and attempt completion consistently. Record network,
   transaction/output, executable artifact, observed block/tip, threshold,
   observation time, and source identifier without endpoint secrets.
-- [ ] Wire in reorg detection and supersession; preserve old claims. Missing data
+- [ ] Wire in historical reorg supersession; preserve old claims. The observer
+  already marks a transaction whose recorded inclusion block is no longer
+  canonical as `reorged`; previous-claim comparison/supersession remains to be
+  connected. Missing data
   or an RPC outage alone must not be classified as a reorg or identity mismatch.
 - [ ] Schedule revalidation and define freshness/expiry. The recheck-depth setting
   may prioritize recent observations; it must not imply old evidence stays fresh
   forever or that deep reorgs are impossible.
 
-Pass condition: real adapter/worker integration produces inspectable evidence
-for IDL and no-IDL deployments, with explicit failure and freshness behavior.
+Pass condition: the adapter and leased-job persistence path produce inspectable
+evidence for IDL and no-IDL deployments, with explicit failure behavior. A
+standalone worker loop, revalidation scheduler, and public freshness projection
+remain to be connected.
 
 ### 6. Expose registration and verification separately
 
@@ -224,7 +230,7 @@ foundations, but those are not a running verification pipeline.
 | Acceptance criterion | Current evidence | Status |
 | --- | --- | --- |
 | Persist jobs, leasing/concurrency, idempotency, retries, attempt history | Retry policy and job-state enums exist; no durable queue/leases/attempt storage or worker | Incomplete |
-| Configurable testnet RPC, bounded timeouts/resources | Configuration fields and database network bootstrap exist; `rpc.rs` is empty and limits are not enforced by an adapter | Partial |
+| Configurable testnet RPC, bounded timeouts/resources | `CkbRpcClient` validates genesis, applies request deadlines, bounds response bytes, and keeps endpoint labels non-secret | Implemented |
 | Transient outages are retryable, not successful/permanently false | Pure retry classification and inconclusive reorg handling have tests; no worker/public projection integration | Partial |
 | Duplicate scheduling, interruption/recovery, exhaustion, stale evidence tests | Retry exhaustion is unit-tested; queue/recovery/freshness integration is absent | Partial |
 
@@ -232,10 +238,10 @@ foundations, but those are not a running verification pipeline.
 
 | Acceptance criterion | Current evidence | Status |
 | --- | --- | --- |
-| Resolve code cells and verify executable identity | No live RPC resolution or executable-to-deployment comparison | Incomplete |
-| Record outpoint/network/block/threshold/time evidence | Typed evidence and claim storage schema exist; no worker records chain observations | Partial |
-| Check liveness and retain spent history without active presentation | Liveness types exist; no live check or evidence projection | Incomplete |
-| Explicit missing/pending/reorg/stale/RPC-failure handling | Pure state, confirmation, reorg and retry contracts exist; end-to-end handling/freshness is absent | Partial |
+| Resolve code cells and verify executable identity | `observe_deployment` resolves transaction/output, checks canonical inclusion, selector identity, and exact executable bytes | Implemented |
+| Record outpoint/network/block/threshold/time evidence | `complete_with_evidence` appends immutable claim snapshots and fences completion to the lease | Implemented |
+| Check liveness and retain spent history without active presentation | Observer records live/dead/unknown independently; public freshness projection is still pending | Partial |
+| Explicit missing/pending/reorg/stale/RPC-failure handling | Pending, unavailable, failed, spent, and non-canonical-inclusion snapshots are explicit; historical supersession and freshness are still pending | Partial |
 | Test IDL/no-IDL deployments and document independent verification | M1 tests cover publication/public reads, not chain verification; consumer workflow still needs implementation evidence | Incomplete |
 
 Relevant implementation: [configuration](../server/src/config.rs),
