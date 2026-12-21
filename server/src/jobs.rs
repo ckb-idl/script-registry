@@ -1,0 +1,269 @@
+//! Durable verification-job scheduling and lease lifecycle.
+//!
+//! This module deliberately does not perform RPC verification. Step 5 supplies
+//! the processor. Jobs are still persisted and claimed independently of HTTP
+//! requests, so a later worker can safely resume after interruption.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::error::{AppError, HttpResult};
+
+#[derive(Debug, Clone, FromRow)]
+pub struct VerificationJob {
+    pub id: Uuid,
+    pub deployment_reference_id: Uuid,
+    pub state: String,
+    pub available_at: DateTime<Utc>,
+    pub worker_id: Option<String>,
+    pub lease_token: Option<Uuid>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub attempt_count: i32,
+    pub failed_attempts: i32,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobLease {
+    pub job: VerificationJob,
+    pub lease_token: Uuid,
+    pub attempt_number: i32,
+}
+
+#[derive(Debug, Clone)]
+pub enum JobOutcome {
+    Succeeded,
+    Poll {
+        available_at: DateTime<Utc>,
+        code: String,
+    },
+    Retry {
+        available_at: DateTime<Utc>,
+        code: String,
+        message: String,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
+    DeadLetter {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum JobError {
+    #[error("job lease is stale or no longer owned by this worker")]
+    StaleLease,
+    #[error("job is not eligible for requeue")]
+    NotDeadLetter,
+}
+
+impl From<JobError> for AppError {
+    fn from(value: JobError) -> Self {
+        match value {
+            JobError::StaleLease => AppError::Conflict(value.to_string()),
+            JobError::NotDeadLetter => AppError::Conflict(value.to_string()),
+        }
+    }
+}
+
+/// Insert one logical job per deployment. Safe to call from the same database
+/// transaction as the deployment insert. Replays return the existing job ID.
+pub async fn enqueue_deployment_verification(
+    transaction: &mut Transaction<'_, Postgres>,
+    deployment_reference_id: Uuid,
+) -> HttpResult<Uuid> {
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO verification_jobs (deployment_reference_id) VALUES ($1) \
+         ON CONFLICT (deployment_reference_id) DO NOTHING RETURNING id",
+    )
+    .bind(deployment_reference_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(AppError::from)?;
+    if let Some(id) = inserted {
+        return Ok(id);
+    }
+    sqlx::query_scalar("SELECT id FROM verification_jobs WHERE deployment_reference_id = $1")
+        .bind(deployment_reference_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(AppError::from)
+}
+
+/// Atomically claim the oldest eligible job. Expired leases become claimable,
+/// which recovers work after a worker crash without a separate sweeper.
+pub async fn claim_next(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_duration: Duration,
+) -> HttpResult<Option<JobLease>> {
+    if worker_id.trim().is_empty() || worker_id.len() > 128 || lease_duration.is_zero() {
+        return Err(AppError::Config(
+            "verification worker identity and lease duration are invalid".to_string(),
+        ));
+    }
+    let seconds = i64::try_from(lease_duration.as_secs())
+        .map_err(|_| AppError::Config("verification lease duration is too large".to_string()))?;
+    if seconds == 0 {
+        return Err(AppError::Config(
+            "verification lease duration must be at least one second".to_string(),
+        ));
+    }
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let job: Option<VerificationJob> = sqlx::query_as(
+        r#"WITH candidate AS (
+             SELECT id FROM verification_jobs
+             WHERE (state IN ('queued', 'retry_wait') AND available_at <= now())
+                OR (state = 'running' AND lease_expires_at <= now())
+             ORDER BY available_at, id
+             FOR UPDATE SKIP LOCKED LIMIT 1
+         )
+         UPDATE verification_jobs AS jobs
+         SET state = 'running', worker_id = $1, lease_token = gen_random_uuid(),
+             lease_expires_at = now() + ($2 * interval '1 second'),
+             attempt_count = jobs.attempt_count + 1, updated_at = now()
+         FROM candidate
+         WHERE jobs.id = candidate.id
+         RETURNING jobs.id, jobs.deployment_reference_id, jobs.state::text,
+             jobs.available_at, jobs.worker_id, jobs.lease_token, jobs.lease_expires_at,
+             jobs.attempt_count, jobs.failed_attempts, jobs.last_error_code,
+             jobs.last_error_message"#,
+    )
+    .bind(worker_id)
+    .bind(seconds)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let Some(job) = job else {
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok(None);
+    };
+    let lease_token = job.lease_token.ok_or_else(|| {
+        AppError::ServiceUnavailable("claimed verification job has no lease token".to_string())
+    })?;
+    let attempt_number = job.attempt_count;
+    sqlx::query(
+        "INSERT INTO verification_job_attempts (job_id, attempt_number, state) \
+         VALUES ($1, $2, 'running')",
+    )
+    .bind(job.id)
+    .bind(attempt_number)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok(Some(JobLease {
+        job,
+        lease_token,
+        attempt_number,
+    }))
+}
+
+/// Complete an attempt only when its lease token still owns the job. This is
+/// the fencing check that prevents an expired worker from publishing stale data.
+pub async fn complete(pool: &PgPool, lease: &JobLease, outcome: JobOutcome) -> HttpResult<()> {
+    let (job_state, attempt_state, available_at, code, message, completed) = match outcome {
+        JobOutcome::Succeeded => ("succeeded", "succeeded", None, None, None, true),
+        JobOutcome::Poll { available_at, code } => (
+            "queued",
+            "poll_wait",
+            Some(available_at),
+            Some(code),
+            None,
+            false,
+        ),
+        JobOutcome::Retry {
+            available_at,
+            code,
+            message,
+        } => (
+            "retry_wait",
+            "retry_wait",
+            Some(available_at),
+            Some(code),
+            Some(message),
+            false,
+        ),
+        JobOutcome::Failed { code, message } => {
+            ("failed", "failed", None, Some(code), Some(message), true)
+        }
+        JobOutcome::DeadLetter { code, message } => (
+            "dead_letter",
+            "dead_letter",
+            None,
+            Some(code),
+            Some(message),
+            true,
+        ),
+    };
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    let updated = sqlx::query(
+        r#"UPDATE verification_jobs
+           SET state = $1::verification_job_state,
+               available_at = COALESCE($2, available_at),
+               failed_attempts = failed_attempts + CASE WHEN $3::verification_attempt_state IN ('retry_wait', 'dead_letter') THEN 1 ELSE 0 END,
+               last_error_code = $4, last_error_message = $5,
+               worker_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+               completed_at = CASE WHEN $6 THEN now() ELSE NULL END, updated_at = now()
+           WHERE id = $7 AND state = 'running'::verification_job_state AND lease_token = $8"#,
+    )
+    .bind(job_state)
+    .bind(available_at)
+    .bind(attempt_state)
+    .bind(code.as_deref())
+    .bind(message.as_deref())
+    .bind(completed)
+    .bind(lease.job.id)
+    .bind(lease.lease_token)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(JobError::StaleLease.into());
+    }
+    sqlx::query(
+        r#"UPDATE verification_job_attempts
+           SET state = $1::verification_attempt_state,
+               finished_at = now(), outcome_code = $2, error_message = $3
+           WHERE job_id = $4 AND attempt_number = $5
+             AND state = 'running'::verification_attempt_state"#,
+    )
+    .bind(attempt_state)
+    .bind(code.as_deref())
+    .bind(message.as_deref())
+    .bind(lease.job.id)
+    .bind(lease.attempt_number)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    transaction.commit().await.map_err(AppError::from)
+}
+
+/// Explicit operator recovery for exhausted jobs. A future admin endpoint can
+/// add authorization and audit around this primitive.
+pub async fn requeue_dead_letter(pool: &PgPool, job_id: Uuid) -> HttpResult<()> {
+    let updated = sqlx::query(
+        r#"UPDATE verification_jobs
+           SET state = 'queued', available_at = now(),
+               worker_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+               failed_attempts = 0, last_error_code = NULL, last_error_message = NULL,
+               completed_at = NULL, updated_at = now()
+           WHERE id = $1 AND state = 'dead_letter'::verification_job_state"#,
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await
+    .map_err(AppError::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(JobError::NotDeadLetter.into());
+    }
+    Ok(())
+}

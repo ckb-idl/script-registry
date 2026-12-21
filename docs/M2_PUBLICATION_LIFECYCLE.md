@@ -122,6 +122,12 @@ Job creation remains Step 4.
 
 ### 4. Implement the durable job lifecycle (#12)
 
+Current status: the durable job store, atomic enqueueing, lease claiming,
+attempt history, fencing, recovery, and dead-letter primitives are implemented.
+The worker processor loop is intentionally connected in Step 5, where it will
+perform the RPC verification instead of marking jobs successful without chain
+evidence.
+
 - [ ] Persist jobs and attempt history in PostgreSQL, with deduplication keys,
   scheduled times, leases, bounded concurrency, and lease recovery.
 - [ ] Insert registration, audit event, and initial job in one database

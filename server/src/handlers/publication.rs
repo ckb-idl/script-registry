@@ -20,6 +20,7 @@ use crate::{
         authorization::{require_namespace_permission, require_namespace_permission_locked},
     },
     error::{AppError, HttpResult},
+    jobs::enqueue_deployment_verification,
     publication::{
         audit_metadata, normalized_identifier, normalized_version, optional_text, record_audit,
         required_text, sha256_bytes,
@@ -507,8 +508,9 @@ pub async fn publish_release(
         let transaction_hash = sha256_bytes("transaction_hash", &deployment.transaction_hash)?;
         let code_hash = sha256_bytes("code_hash", &deployment.code_hash)?;
         let hash_type = parse_hash_type(&deployment.hash_type)?;
-        sqlx::query("INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, $5::ckb_hash_type, $6)")
-            .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).execute(&mut *transaction).await.map_err(AppError::from)?;
+        let deployment_id: Uuid = sqlx::query_scalar("INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, $5::ckb_hash_type, $6) RETURNING id")
+            .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
+        enqueue_deployment_verification(&mut transaction, deployment_id).await?;
     }
     let coordinate = format!("{}/{}@{}", namespace.normalized_name, package_name, version);
     record_audit(
@@ -688,6 +690,7 @@ pub async fn register_deployment(
     .fetch_one(&mut *transaction)
     .await
     .map_err(AppError::from)?;
+    enqueue_deployment_verification(&mut transaction, id).await?;
     record_audit(
         &mut transaction,
         publisher.publisher_id,

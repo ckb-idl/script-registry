@@ -11,6 +11,7 @@ swagger-ui = ["dep:utoipa-swagger-ui"]
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 dotenvy = "0.15"
 hex = "0.4"

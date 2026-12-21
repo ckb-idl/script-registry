@@ -6,6 +6,7 @@ use axum::{
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
+use script_registry_server::jobs::{JobOutcome, claim_next, complete};
 use script_registry_server::{
     artifacts::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
@@ -608,6 +609,26 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve release request");
         assert_eq!(published_release.status(), StatusCode::CREATED);
+        let initial_deployment_id: Uuid = sqlx::query_scalar(
+            "SELECT deployment_references.id FROM deployment_references \
+             INNER JOIN releases ON releases.id = deployment_references.release_id \
+             INNER JOIN packages ON packages.id = releases.package_id \
+             INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+             WHERE namespaces.normalized_name = 'publish_test' \
+               AND packages.normalized_name = 'simple_lock' \
+               AND releases.normalized_version = '1.0.0'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("find initial deployment");
+        let initial_job_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE deployment_reference_id = $1",
+        )
+        .bind(initial_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count initial verification jobs");
+        assert_eq!(initial_job_count, 1, "publication schedules one job");
 
         let no_deployment_release = json!({
             "version": "1.0.2",
@@ -632,6 +653,28 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve no-deployment release request");
         assert_eq!(no_deployment_response.status(), StatusCode::CREATED);
+        let no_deployment_id: Uuid = sqlx::query_scalar(
+            "SELECT releases.id FROM releases \
+             INNER JOIN packages ON packages.id = releases.package_id \
+             INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+             WHERE namespaces.normalized_name = 'publish_test' \
+               AND packages.normalized_name = 'simple_lock' \
+               AND releases.normalized_version = '1.0.2'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("find no-deployment release");
+        let no_deployment_job_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs jobs INNER JOIN deployment_references deployments ON deployments.id = jobs.deployment_reference_id WHERE deployments.release_id = $1",
+        )
+        .bind(no_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count no-deployment jobs");
+        assert_eq!(
+            no_deployment_job_count, 0,
+            "undeployed release schedules no job"
+        );
 
         let deployment_registration = json!({
             "executable_sha256": executable_sha256,
@@ -764,6 +807,52 @@ async fn m1_schema_enforces_publication_boundaries() {
             community_body["registered_by_publisher_id"],
             github_account.publisher_id.to_string()
         );
+        let queued_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("count queued verification jobs");
+        assert_eq!(queued_jobs, 3, "each registered deployment has one job");
+
+        let first_lease = claim_next(&pool, "test-worker-1", Duration::from_secs(1))
+            .await
+            .expect("claim first verification job")
+            .expect("a queued job exists");
+        sqlx::query("UPDATE verification_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+            .bind(first_lease.job.id)
+            .execute(&pool)
+            .await
+            .expect("expire first worker lease");
+        let recovered_lease = claim_next(&pool, "test-worker-2", Duration::from_secs(30))
+            .await
+            .expect("recover expired verification job")
+            .expect("expired job is claimable");
+        assert_eq!(recovered_lease.job.id, first_lease.job.id);
+        assert_eq!(
+            recovered_lease.attempt_number,
+            first_lease.attempt_number + 1
+        );
+        assert!(matches!(
+            complete(&pool, &first_lease, JobOutcome::Succeeded).await,
+            Err(script_registry_server::error::AppError::Conflict(_))
+        ));
+        complete(
+            &pool,
+            &recovered_lease,
+            JobOutcome::DeadLetter {
+                code: "test_exhausted".to_string(),
+                message: "test dead-letter transition".to_string(),
+            },
+        )
+        .await
+        .expect("complete recovered job as dead letter");
+        let dead_letter_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE id = $1 AND state = 'dead_letter'",
+        )
+        .bind(recovered_lease.job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count dead-letter job");
+        assert_eq!(dead_letter_count, 1);
 
         let missing_executable_release = json!({
             "version": "1.0.3",
