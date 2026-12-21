@@ -10,7 +10,9 @@ must opt in. Existing profiles default to display only. There is no backfill.
 
 ## Operator setup
 
-Run the API once to apply all pending migrations. Keep the signing key outside
+Stop any older issuer before applying migrations. Review previously failed or
+cancelled rows that have transaction hashes for uncertain submissions before
+resuming. Run the API once to apply all pending migrations. Keep the signing key outside
 the API, repository, logs and container images. Prepare a separate worker process
 with these environment variables.
 
@@ -62,19 +64,28 @@ WHERE status <> 'committed'
 ORDER BY retry_at;
 ```
 
-One signed transaction is in flight at a time. The worker persists it as
-`prepared` before submission, checks the hash on restart, and only resends the
-same bytes when the node reports an unknown transaction. It polls `submitted`
-transactions until commitment. Withdrawal of consent stops further sends.
-Stopping the worker pauses processing. Disabling the API flag stops new jobs.
+The worker reserves the wallet for one signed transaction at a time. It records
+`prepared` with the signed bytes, then commits `submitting` before the first
+send. From that point a lost response can mean the node has the transaction.
+A retry checks the hash and can only resend the original bytes while consent
+is current and the node reports the transaction as unknown.
 
-Transient failures retry with increasing delays. Rejection, twelve consecutive
-errors or 24 hours without confirmation stop processing that row. Inspect the
-stored hash on chain before any intervention, including for failed or cancelled
-jobs. A node may have received a transaction even if its response was lost.
-Never create a replacement for an uncertain submission. After fixing a lookup,
-wallet or node problem, only a failed row with a null transaction hash can safely
-be returned to `queued` with zero attempts and `retry_at = now()`.
+Withdrawal cancels unsent work. If a send may have occurred, the worker stops
+sending and keeps checking the hash. It also switches to `reconciling` after
+24 hours without confirmation or twelve consecutive errors on a signed job.
+This state survives restarts. It blocks new drafts and permits status checks
+only, even when the transaction disappears from the node’s view. The worker
+releases the reservation on confirmed commitment or rejection.
+
+If a hash stays unknown, pause the worker and reconcile it against the chain
+and the wallet’s inputs. Keep the reservation until the transaction is known
+to have committed or can no longer commit. A timeout or missing RPC result
+alone is insufficient. Never replace an uncertain transaction. Unsigned jobs
+fail after twelve consecutive errors. After correcting the cause, a failed
+row without a transaction hash can be returned to `queued` with zero attempts
+and `retry_at = now()`.
+
+Stopping the worker pauses processing. Disabling the API flag stops new jobs.
 
 ## Testing
 

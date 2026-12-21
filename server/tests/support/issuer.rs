@@ -19,6 +19,7 @@ use vellum_sdk::{
 struct Node {
     submissions: Vec<Value>,
     status: &'static str,
+    lose_response: bool,
     wrong_network: bool,
 }
 
@@ -55,14 +56,14 @@ fn rpc(req: &Value, wallet: &SignerConfig, state: &mut Node) -> Value {
         }
         "send_transaction" => {
             state.submissions.push(arg.clone());
-            if state.submissions.len() == 1 {
+            if std::mem::take(&mut state.lose_response) {
                 return json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32603,"message":"response lost"}});
             }
             let tx: ckb_jsonrpc_types::Transaction = serde_json::from_value(arg.clone()).unwrap();
             json!(hex_value(Transaction::from(tx).calc_tx_hash().as_slice()))
         }
         "get_transaction" if !state.status.is_empty() => {
-            let mut tx = state.submissions[0].clone();
+            let mut tx = state.submissions.last().unwrap().clone();
             tx["hash"] = arg.clone();
             json!({"transaction":tx,"tx_status":{"status":state.status}})
         }
@@ -87,6 +88,17 @@ async fn tick(worker: &Issuer, db: &sqlx::PgPool, id: Uuid, expected: &str) {
     .await
     .unwrap();
     assert_eq!(status, expected);
+}
+
+async fn assert_reserved(worker: &Issuer, db: &sqlx::PgPool, id: Uuid) {
+    let reserved=sqlx::query_scalar::<_,bool>(
+        "SELECT signed_tx IS NOT NULL AND tx_hash IS NOT NULL FROM vellum_release_claims WHERE release_id=$1",
+    ).bind(id).fetch_one(db).await.unwrap();
+    assert!(reserved);
+    assert!(
+        !worker.tick(db).await.unwrap(),
+        "another release became eligible"
+    );
 }
 
 pub(super) async fn check_issuance(
@@ -127,8 +139,10 @@ pub(super) async fn check_issuance(
     tick(&worker, db, id, "queued").await;
     node.lock().unwrap().wrong_network = false;
     tick(&worker, db, id, "prepared").await;
+    tick(&worker, db, id, "submitting").await;
     assert!(node.lock().unwrap().submissions.is_empty());
-    tick(&worker, db, id, "prepared").await;
+    node.lock().unwrap().lose_response = true;
+    tick(&worker, db, id, "submitting").await;
     let restarted = Issuer::new(issuer, key, &url, state.vellum, 10).unwrap();
     tick(&restarted, db, id, "submitted").await;
     {
@@ -182,12 +196,17 @@ pub(super) async fn check_issuance(
     }
     node.lock().unwrap().status = "pending";
     tick(&worker, db, id, "submitted").await;
+    let stale = publish(app, session, "2.0.3", 0x68, 201).await;
+    sqlx::query("UPDATE vellum_release_claims SET prepared_at=now()-interval '25 hours' WHERE release_id=$1")
+        .bind(id).execute(db).await.unwrap();
+    for status in ["pending", "proposed", ""] {
+        node.lock().unwrap().status = status;
+        tick(&restarted, db, id, "reconciling").await;
+        assert_reserved(&worker, db, id).await;
+        assert_eq!(node.lock().unwrap().submissions.len(), 2);
+    }
     node.lock().unwrap().status = "committed";
     tick(&worker, db, id, "committed").await;
-    assert!(!worker.tick(db).await.unwrap());
-    let stale = publish(app, session, "2.0.3", 0x68, 201).await;
-    let limited = Issuer::new(issuer, key, &url, state.vellum, 1).unwrap();
-    assert!(!limited.tick(db).await.unwrap());
     responses.lock().unwrap().1 = lookup("123456", &[FIRST]);
     tick(
         &worker,
@@ -217,11 +236,57 @@ pub(super) async fn check_issuance(
     let failed = failed["id"].as_str().unwrap().parse().unwrap();
     tick(&worker, db, failed, "prepared").await;
     let rotated = Issuer::new(Did([0x22; 20]), key, &url, state.vellum, 10).unwrap();
-    tick(&rotated, db, failed, "prepared").await;
+    tick(&worker, db, failed, "submitting").await;
+    tick(&rotated, db, failed, "submitting").await;
     assert_eq!(node.lock().unwrap().submissions.len(), 2);
     tick(&worker, db, failed, "submitted").await;
+    let next = publish(app, session, "2.0.6", 0x6b, 201).await;
+    let next = next["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE vellum_release_claims SET attempts=11 WHERE release_id=$1")
+        .bind(failed)
+        .execute(db)
+        .await
+        .unwrap();
+    node.lock().unwrap().wrong_network = true;
+    tick(&worker, db, failed, "reconciling").await;
+    assert_reserved(&restarted, db, failed).await;
+    node.lock().unwrap().wrong_network = false;
+    tick(&restarted, db, failed, "reconciling").await;
+    assert_reserved(&worker, db, failed).await;
+    assert_eq!(node.lock().unwrap().submissions.len(), 3);
     node.lock().unwrap().status = "rejected";
     tick(&worker, db, failed, "failed").await;
+    let limited = Issuer::new(issuer, key, &url, state.vellum, 1).unwrap();
+    assert!(!limited.tick(db).await.unwrap());
+    node.lock().unwrap().status = "";
+    tick(&worker, db, next, "prepared").await;
+    tick(&worker, db, next, "submitting").await;
+    node.lock().unwrap().lose_response = true;
+    tick(&worker, db, next, "submitting").await;
+    request(app, "DELETE", SETTINGS, session, Value::Null, 204).await;
+    tick(&worker, db, next, "reconciling").await;
+    request(
+        app,
+        "PUT",
+        SETTINGS,
+        session,
+        json!({"did":CHOSEN,"issue_publication_claims":true}),
+        200,
+    )
+    .await;
+    tick(&worker, db, next, "reconciling").await;
+    assert_eq!(node.lock().unwrap().submissions.len(), 4);
+    node.lock().unwrap().status = "committed";
+    tick(&worker, db, next, "committed").await;
+    let unsigned = publish(app, session, "2.0.7", 0x6c, 201).await;
+    let unsigned = unsigned["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE vellum_release_claims SET attempts=11 WHERE release_id=$1")
+        .bind(unsigned)
+        .execute(db)
+        .await
+        .unwrap();
+    node.lock().unwrap().wrong_network = true;
+    tick(&worker, db, unsigned, "failed").await;
     assert!(!worker.tick(db).await.unwrap());
     assert!(
         !sqlx::query_scalar::<_, bool>(

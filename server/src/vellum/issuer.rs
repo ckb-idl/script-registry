@@ -25,12 +25,20 @@ struct Job {
     published_at: i64,
     subject_did: String,
     provider_subject: String,
+    status: String,
     tx_hash: Option<Vec<u8>>,
     signed_tx: Option<Vec<u8>>,
     timed_out: bool,
 }
 
 impl Job {
+    fn stop_sending(&self) -> Outcome {
+        match self.status.as_str() {
+            "queued" | "prepared" => Outcome::Finished("cancelled"),
+            _ => Outcome::Reconcile,
+        }
+    }
+
     async fn authorized(&self, db: &mut Transaction<'_, Postgres>, lock: bool) -> Result<bool> {
         let lock = if lock { "FOR SHARE OF i,p" } else { "" };
         let authorized = sqlx::query_scalar::<_, Uuid>(&format!(
@@ -59,7 +67,9 @@ pub struct Issuer {
 
 enum Outcome {
     Prepared(vellum_sdk::Transaction),
+    Submitting,
     Submitted,
+    Reconcile,
     Finished(&'static str),
 }
 
@@ -85,7 +95,7 @@ impl Issuer {
             match self.wallet.status(hash.clone()).await? {
                 Status::Committed => return Ok(Outcome::Finished("committed")),
                 Status::Rejected => return Ok(Outcome::Finished("failed")),
-                _ if job.timed_out => return Ok(Outcome::Finished("failed")),
+                _ if job.timed_out || job.status == "reconciling" => return Ok(Outcome::Reconcile),
                 Status::Pending | Status::Proposed => return Ok(Outcome::Submitted),
                 Status::Unknown => {}
             }
@@ -100,14 +110,15 @@ impl Issuer {
                 .iter()
                 .any(|profile| profile.did == job.subject_did)
         {
-            return Ok(Outcome::Finished("cancelled"));
+            return Ok(job.stop_sending());
         }
 
         match (hash, job.signed_tx.as_deref()) {
+            (Some(_), Some(_)) if job.status == "prepared" => Ok(Outcome::Submitting),
             (Some(hash), Some(tx)) => {
                 // Serialize the send with unlinking, without locking the account while building the draft.
                 if !job.authorized(db, true).await? {
-                    return Ok(Outcome::Finished("cancelled"));
+                    return Ok(job.stop_sending());
                 }
                 self.wallet.submit(job, hash, tx).await?;
                 Ok(Outcome::Submitted)
@@ -131,13 +142,13 @@ impl Issuer {
         let job = sqlx::query_as::<_, Job>(
             "SELECT j.release_id, n.normalized_name AS namespace, k.normalized_name AS package,
                     r.normalized_version AS version, floor(extract(epoch FROM r.published_at))::bigint AS published_at,
-                    j.subject_did, j.provider_subject, j.tx_hash, j.signed_tx,
+                    j.subject_did, j.provider_subject, j.status, j.tx_hash, j.signed_tx,
                     coalesce(j.prepared_at < now()-interval '24 hours', false) AS timed_out
              FROM vellum_release_claims j JOIN releases r ON r.id = j.release_id
              JOIN packages k ON k.id = r.package_id JOIN namespaces n ON n.id = k.namespace_id
-             WHERE j.retry_at <= now() AND (j.status IN ('prepared','submitted') OR
+             WHERE j.retry_at <= now() AND (j.signed_tx IS NOT NULL OR
                (j.status='queued' AND NOT EXISTS
-                 (SELECT 1 FROM vellum_release_claims WHERE status IN ('prepared','submitted'))
+                 (SELECT 1 FROM vellum_release_claims WHERE signed_tx IS NOT NULL)
                  AND (SELECT count(*) FROM vellum_release_claims WHERE prepared_at > now()-interval '24 hours') < $1))
              ORDER BY j.retry_at, j.release_id LIMIT 1 FOR UPDATE OF j"
         )
@@ -159,6 +170,25 @@ impl Issuer {
                 .bind(job.release_id)
                 .bind(tx.as_slice())
                 .bind(tx.calc_tx_hash().as_slice())
+                .execute(&mut *db)
+                .await?;
+            }
+            Ok(Ok(Outcome::Submitting)) => {
+                // Persist intent before the first send. A crash may lose the node's response.
+                sqlx::query(
+                    "UPDATE vellum_release_claims SET status='submitting', attempts=0, retry_at=now()
+                     WHERE release_id=$1",
+                )
+                .bind(job.release_id)
+                .execute(&mut *db)
+                .await?;
+            }
+            Ok(Ok(Outcome::Reconcile)) => {
+                sqlx::query(
+                    "UPDATE vellum_release_claims SET status='reconciling',
+                     retry_at=now()+interval '5 minutes' WHERE release_id=$1",
+                )
+                .bind(job.release_id)
                 .execute(&mut *db)
                 .await?;
             }
@@ -184,11 +214,13 @@ impl Issuer {
             _ => {
                 tracing::warn!(release = %job.release_id, "publication receipt attempt failed");
                 sqlx::query(
-                    "UPDATE vellum_release_claims SET attempts=attempts+1,
-                    retry_at=now()+interval '15 seconds' * (1 << least(attempts,8)),
-                    status=CASE WHEN attempts>=11 THEN 'failed' ELSE status END,
-                    signed_tx=CASE WHEN attempts>=11 THEN NULL ELSE signed_tx END
-                    WHERE release_id=$1",
+                    "UPDATE vellum_release_claims SET attempts=least(attempts+1,12),
+                     retry_at=now()+interval '15 seconds' * (1 << least(attempts,8)),
+                     status=CASE
+                         WHEN attempts < 11 THEN status
+                         WHEN signed_tx IS NOT NULL THEN 'reconciling'
+                         ELSE 'failed' END
+                     WHERE release_id=$1",
                 )
                 .bind(job.release_id)
                 .execute(&mut *db)
