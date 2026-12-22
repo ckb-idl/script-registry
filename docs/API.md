@@ -3,7 +3,9 @@
 The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the
 publication lifecycle. Releases require one executable artifact, while deployment
 references are optional. Deployment registration is available to namespace
-publishers and owners; worker verification remains an M2 follow-up.
+publishers and owners; verification projections are public reads of registry
+evidence and do not grant mutation authority. The independent worker loop and
+live chain observation remain M2 follow-up work.
 
 ## Generated API documentation
 
@@ -78,7 +80,8 @@ Useful negative checks:
 Public endpoints include health, OpenAPI, Swagger, and OAuth initiation and
 callback. `GET /auth/me` and every publication mutation require the browser
 session. Namespace owners may publish and manage membership; namespace
-publishers may publish but cannot manage membership.
+publishers may publish but cannot manage membership. Verification projections
+are public reads and do not grant publication or membership permissions.
 
 ## M1 publication API
 

@@ -66,14 +66,14 @@ consumers should be able to reproduce them through their own node/RPC.
 
 ### 1. Correct the schema and establish the executable relationship
 
-- [ ] Add a forward migration removing `releases_require_deployment_reference`
+- [x] Add a forward migration removing `releases_require_deployment_reference`
   and its obsolete function; do not rewrite applied migrations.
-- [ ] Enforce exactly one `executable` attachment per published release. Combine
+- [x] Enforce exactly one `executable` attachment per published release. Combine
   at-most-one uniqueness with a deferred required-attachment check so release and
   attachment inserts can commit together. Retain artifact-kind compatibility.
-- [ ] Add a deployment-to-release-executable relationship with same-release and
+- [x] Add a deployment-to-release-executable relationship with same-release and
   executable-role enforcement. Preserve immutable deployment declarations.
-- [ ] Extend audit vocabulary for deployment registration as needed.
+- [x] Extend audit vocabulary for deployment registration as needed.
 - [x] Handle existing rows explicitly: pre-M2 releases without an executable are
   marked `legacy_without_executable` and remain readable without fabricating
   bytes or deleting history. Existing deployment references are backfilled only
@@ -87,16 +87,16 @@ multiple, wrong-kind, or cross-release executable associations cannot.
 
 ### 2. Correct publication admission and freeze the release artifacts
 
-- [ ] Allow `deployments` to be omitted or empty in `PublishReleaseRequest`.
+- [x] Allow `deployments` to be omitted or empty in `PublishReleaseRequest`.
   Remove the handler's nonempty deployment-list check.
-- [ ] Require the one executable, with optional IDL/manifest/other attachments.
+- [x] Require the one executable, with optional IDL/manifest/other attachments.
   Preserve authorization, resource limits, exact-byte validation, audit
   atomicity, and rejection of immutable-release mutations.
-- [ ] Validate a supplied binding manifest against the actual artifacts it names;
+- [x] Validate a supplied binding manifest against the actual artifacts it names;
   canonical manifest syntax alone is not proof of bundle consistency.
-- [ ] Keep bound IDL, manual/legacy interface attestation, and no-IDL paths
+- [x] Keep bound IDL, manual/legacy interface attestation, and no-IDL paths
   distinct. Do not require a binding trailer on every executable.
-- [ ] Do not offer later artifact attachment/replacement as part of deployment
+- [x] Do not offer later artifact attachment/replacement as part of deployment
   registration. Different executable bytes require a new release.
 
 Pass condition: both IDL and no-IDL releases can be published before deployment;
@@ -110,11 +110,11 @@ Implemented endpoint:
 POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments
 ```
 
-- [ ] Accept network, transaction hash, output index, selector hash/type, and
+- [x] Accept network, transaction hash, output index, selector hash/type, and
   the release executable attachment reference. Return a stable deployment ID.
 - [x] Require an active authenticated publisher. Namespace members are recorded
   as `publisher`; other authenticated publishers are recorded as `community`.
-- [ ] Support multiple outpoints/networks for the same immutable executable.
+- [x] Support multiple outpoints/networks for the same immutable executable.
   Declare network support explicitly; M2 verification targets CKB testnet.
 - [x] Define duplicate behavior: exact replay returns the existing registration
   without new jobs/audits; conflicting declarations for the same release/network/
@@ -134,17 +134,17 @@ The worker processor loop is intentionally connected in Step 5, where it will
 perform the RPC verification instead of marking jobs successful without chain
 evidence.
 
-- [ ] Persist jobs and attempt history in PostgreSQL, with deduplication keys,
+- [x] Persist jobs and attempt history in PostgreSQL, with deduplication keys,
   scheduled times, leases, bounded concurrency, and lease recovery.
-- [ ] Insert registration, audit event, and initial job in one database
+- [x] Insert registration, audit event, and initial job in one database
   transaction. Rollback must leave neither an orphan job nor an unscheduled
   committed registration.
-- [ ] Use ownership/fencing checks so an expired worker cannot publish stale
+- [x] Use ownership/fencing checks so an expired worker cannot publish stale
   results after a replacement worker takes over.
-- [ ] Connect `verification/retry.rs` to persisted attempt counts and scheduling.
+- [ ] Connect `verification/retry.rs` to a running worker's persisted attempt counts and scheduling.
   Polling is not a failed execution. Exhaustion leaves an unavailable result,
   never a false assertion that the script is invalid.
-- [ ] Preserve failure details; support an explicit audited dead-letter requeue.
+- [ ] Preserve failure details and add an explicitly audited dead-letter requeue endpoint.
 - [ ] Run the worker independently of request handling and implement shutdown,
   interruption recovery, and operational visibility.
 
@@ -194,31 +194,33 @@ remain to be connected.
 
 ### 7. Integrate the author workflow (#15)
 
-- [ ] Define CLI authentication against the Registry and implement a publishing
+- [x] Define CLI authentication against the Registry and implement a publishing
   command after the corrected HTTP contract is available.
-- [ ] Require an executable while allowing no IDL; reuse existing `bind`/`verify`
+- [x] Require an executable while allowing no IDL; reuse existing `bind`/`verify`
   for bound bundles. Publishing must not implicitly bind or deploy anything.
-- [ ] Add registration of an already-deployed outpoint and verification-status
+- [x] Add registration of an already-deployed outpoint and verification-status
   retrieval. Demonstrate publish-first and deploy-first workflows.
 - [ ] Keep an optional deployment helper as a separately scoped follow-up; it
   must distinguish artifact selection, signing/submission, and registration.
 
 ### 8. Complete regression tests, documentation, and evidence (#12–#16)
 
-- [ ] Update M1 fixtures that currently allow executable-free releases. Preserve
+- [x] Update M1 fixtures that currently allow executable-free releases. Preserve
   no-IDL coverage by supplying an executable without an IDL.
-- [ ] Test publication before deployment, later registration, no-IDL legacy
+- [x] Test publication before deployment, later registration, no-IDL legacy
   binaries, immutability, permissions, duplicates, and transactional failures.
-- [ ] Test worker interruption, expired leases, duplicate scheduling, bounded RPC
-  failures, retry exhaustion, stale observations, and reorg recovery.
-- [ ] Test data/type selector handling, byte matches/mismatches, pending/missing/
+- [x] Test expired leases, duplicate scheduling, bounded RPC failures, and
+  retry/dead-letter primitives. Worker interruption and running-loop recovery
+  remain pending.
+- [x] Test data/type selector helpers, byte matches/mismatches, pending/missing/
   spent cells, confirmation progression, and no-IDL deployment verification.
-- [ ] Document consumer verification: download exact executable bytes; fetch the
+- [x] Document consumer verification: download exact executable bytes; fetch the
   referenced chain data using the correct network; reproduce selector and byte
   checks; inspect confirmations/liveness; independently verify IDL binding when
   present. Explain RPC trust and all unavailable/stale cases.
 - [ ] Link implementation PRs and passing integration evidence. Complete the
-  reference-script testnet demonstration and M2 report under #16.
+  reference-script testnet demonstration and M2 report under #16; live testnet
+  evidence and the worker loop remain outstanding.
 
 Local bundle validation and on-chain IDL binding/legacy attestation integrate with
 #14; they must not be represented as already delivered by this plan. Usage
@@ -257,6 +259,14 @@ They expose independent inclusion, identity, liveness, and IDL-binding states,
 observation timestamps, and a freshness marker. No claim rows still render as
 pending, while stale verified observations are downgraded to unavailable for
 the current response and remain preserved in the immutable claim history.
+
+### Step 7 — CLI author workflow
+
+`ckb-idl-cli` now provides Registry `publish`, `register-deployment`, `status`,
+and `ping` commands. Publication requires an executable, accepts optional exact
+IDL/manifest artifacts, and never submits a transaction or implicitly binds an
+executable. Authentication currently uses the Registry's opaque browser session
+cookie; a dedicated long-lived CLI/API token remains a future auth feature.
 
 Relevant implementation: [configuration](../server/src/config.rs),
 [network bootstrap](../server/src/db/database.rs),
