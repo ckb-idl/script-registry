@@ -98,11 +98,37 @@ struct RpcRequest<'a> {
     params: Value,
 }
 
+#[derive(Debug, PartialEq)]
+enum RpcResultValue {
+    Missing,
+    Null,
+    Value(Value),
+}
+
+impl Default for RpcResultValue {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcResultValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match Option::<Value>::deserialize(deserializer)? {
+            Some(value) => Self::Value(value),
+            None => Self::Null,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RpcEnvelope {
-    // `None` means the JSON member was omitted; `Some(None)` is an explicit
-    // JSON null, which CKB uses to report a transaction that is not known.
-    result: Option<Option<Value>>,
+    // The explicit state distinguishes an omitted result from JSON null, which
+    // CKB uses to report a transaction that is not known.
+    #[serde(default)]
+    result: RpcResultValue,
     error: Option<RpcErrorBody>,
 }
 
@@ -261,8 +287,9 @@ impl CkbRpcClient {
             });
         }
         match envelope.result {
-            Some(result) => Ok(result.unwrap_or(Value::Null)),
-            None => Err(RpcError::Malformed {
+            RpcResultValue::Value(value) => Ok(value),
+            RpcResultValue::Null => Ok(Value::Null),
+            RpcResultValue::Missing => Err(RpcError::Malformed {
                 endpoint: endpoint_name,
                 message: "response omitted both result and error".into(),
             }),
@@ -721,7 +748,7 @@ mod tests {
             "id": 1,
         }))
         .unwrap();
-        assert!(missing.result.is_none());
+        assert_eq!(missing.result, RpcResultValue::Missing);
 
         let explicit_null: RpcEnvelope = serde_json::from_value(json!({
             "jsonrpc": "2.0",
@@ -729,7 +756,7 @@ mod tests {
             "result": null,
         }))
         .unwrap();
-        assert_eq!(explicit_null.result, Some(None));
+        assert_eq!(explicit_null.result, RpcResultValue::Null);
     }
 
     #[tokio::test]
