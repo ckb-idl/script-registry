@@ -23,5 +23,7 @@ USER 10001:10001
 ENV PORT=3000
 ENV OBJECT_STORE_DIR=/app/.local/object-storage
 EXPOSE 3000
+# This probes the API process. Worker containers must override the entrypoint
+# with `--no-healthcheck`, because they do not expose the HTTP health endpoint.
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 CMD ["healthcheck"]
 ENTRYPOINT ["server"]

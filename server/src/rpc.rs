@@ -149,7 +149,7 @@ impl CkbRpcClient {
             .build()
             .map_err(|error| RpcError::Transport {
                 endpoint: "client".into(),
-                message: error.to_string(),
+                message: error.without_url().to_string(),
             })?;
         Ok(Self {
             http,
@@ -265,7 +265,7 @@ impl CkbRpcClient {
             .await
             .map_err(|error| RpcError::Transport {
                 endpoint: endpoint_name.clone(),
-                message: sanitize(error.to_string()),
+                message: sanitize(error.without_url().to_string()),
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -405,7 +405,7 @@ async fn bounded_body(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| RpcError::Transport {
             endpoint: endpoint.clone(),
-            message: sanitize(error.to_string()),
+            message: sanitize(error.without_url().to_string()),
         })?;
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(RpcError::ResponseTooLarge { endpoint, limit });

@@ -19,6 +19,10 @@ async fn main() -> HttpResult<()> {
     let config = Config::from_env()?;
 
     let pool = database::build_pool(config.postgres_connection_options()?).await?;
+    // The worker may start before the API in a deployment. Migrations use
+    // SQLx's database lock, so this is safe when both processes start together.
+    database::run_migrations(&pool).await?;
+    database::ensure_network(&pool, &config.ckb.testnet).await?;
 
     let storage = storage::build_storage(&config).await?;
 

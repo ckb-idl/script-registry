@@ -4,18 +4,21 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use sqlx::{FromRow, PgPool};
-use tokio::{task::JoinSet, time::interval};
+use tokio::{sync::watch, task::JoinSet, time::interval};
 use uuid::Uuid;
 
 use crate::{
     artifacts::ArtifactService,
     config::CkbNetworkConfig,
     error::{AppError, HttpResult},
-    jobs::{JobOutcome, claim_next, complete, complete_with_evidence, outcome_for_evidence},
+    jobs::{
+        JobOutcome, claim_next, complete, complete_with_evidence,
+        outcome_for_evidence as base_outcome_for_evidence,
+    },
     rpc::{CkbRpcClient, DeploymentTarget, RpcError, observe_deployment},
     telemetry::shutdown_signal,
-    verification::retry::{AttemptOutcome, FailureClass, RetryDecision, RetryPolicy},
-    verification::{Hash32, HashType},
+    verification::retry::{AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy},
+    verification::{EvidenceError, Hash32, HashType},
 };
 
 #[derive(Debug, Clone, FromRow)]
@@ -154,8 +157,11 @@ impl VerificationWorker {
         let mut ticker = interval(self.network.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        let shutdown = shutdown_signal();
-        tokio::pin!(shutdown);
+        let (shutdown_sender, mut shutdown_receiver) = watch::channel(false);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = shutdown_sender.send(true);
+        });
 
         tracing::info!(
             worker_id = %self.worker_id,
@@ -164,41 +170,61 @@ impl VerificationWorker {
 
         loop {
             tokio::select! {
-                _ = &mut shutdown => {
-                    tracing::info!("verification worker shutting down");
-                    break;
+                changed = shutdown_receiver.changed() => {
+                    if changed.is_err() || *shutdown_receiver.borrow() {
+                        tracing::info!("verification worker shutting down");
+                        self.drain_available_jobs(&mut shutdown_receiver).await?;
+                        break;
+                    }
                 }
 
                 _ = ticker.tick() => {
-                    self.drain_available_jobs().await?;
+                    if self.drain_available_jobs(&mut shutdown_receiver).await? {
+                        tracing::info!("verification worker shutting down");
+                        break;
+                    }
                 }
             }
         }
 
+        shutdown_task.abort();
         Ok(())
     }
 
     /// Process currently available jobs once. This is used by integration
     /// tests and is also useful for a supervised one-shot worker invocation.
     pub async fn run_once(&self) -> HttpResult<()> {
-        self.drain_available_jobs().await
+        let (_shutdown_sender, mut shutdown_receiver) = watch::channel(false);
+        self.drain_available_jobs(&mut shutdown_receiver)
+            .await
+            .map(|_| ())
     }
 
-    async fn drain_available_jobs(&self) -> HttpResult<()> {
+    /// Claims stop as soon as shutdown is observed. Already claimed attempts
+    /// are allowed to finish, so their leases and evidence complete normally;
+    /// an interrupted process remains recoverable through lease expiry.
+    async fn drain_available_jobs(&self, shutdown: &mut watch::Receiver<bool>) -> HttpResult<bool> {
         let mut tasks = JoinSet::new();
+        let mut stop_claiming = *shutdown.borrow();
         loop {
-            while tasks.len() < self.max_concurrency {
-                let Some(lease) =
-                    claim_next(&self.pool, &self.worker_id, self.lease_duration).await?
-                else {
-                    break;
-                };
-                let worker = self.clone();
-                tasks.spawn(async move { worker.process_claimed(lease).await });
+            while tasks.len() < self.max_concurrency && !stop_claiming {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        stop_claiming = changed.is_err() || *shutdown.borrow();
+                    }
+
+                    result = claim_next(&self.pool, &self.worker_id, self.lease_duration) => {
+                        let Some(lease) = result? else {
+                            break;
+                        };
+                        let worker = self.clone();
+                        tasks.spawn(async move { worker.process_claimed(lease).await });
+                    }
+                }
             }
 
             if tasks.is_empty() {
-                break;
+                return Ok(stop_claiming);
             }
 
             let result = tasks
@@ -209,12 +235,26 @@ impl VerificationWorker {
                 AppError::ServiceUnavailable(format!("verification task panicked: {error}"))
             })??;
         }
+    }
 
-        Ok(())
+    fn is_stale_lease(error: &AppError) -> bool {
+        matches!(
+            error,
+            AppError::Conflict(message)
+                if message == "job lease is stale or no longer owned by this worker"
+        )
     }
 
     async fn process_claimed(&self, lease: crate::jobs::JobLease) -> HttpResult<()> {
         if let Err(error) = self.process_lease(lease.clone()).await {
+            if Self::is_stale_lease(&error) {
+                tracing::debug!(
+                    job_id = %lease.job.id,
+                    deployment_id = %lease.job.deployment_reference_id,
+                    "discarding result from an expired verification lease"
+                );
+                return Ok(());
+            }
             tracing::error!(
                 job_id = %lease.job.id,
                 deployment_id = %lease.job.deployment_reference_id,
@@ -222,7 +262,16 @@ impl VerificationWorker {
                 "verification attempt failed"
             );
             let outcome = self.outcome_for_app_error(&lease, &error);
-            complete(&self.pool, &lease, outcome).await?;
+            if let Err(completion_error) = complete(&self.pool, &lease, outcome).await {
+                if Self::is_stale_lease(&completion_error) {
+                    tracing::debug!(
+                        job_id = %lease.job.id,
+                        "discarding completion for an expired verification lease"
+                    );
+                    return Ok(());
+                }
+                return Err(completion_error);
+            }
         }
         Ok(())
     }
@@ -263,7 +312,7 @@ impl VerificationWorker {
                     + chrono::Duration::from_std(self.network.poll_interval)
                         .expect("poll interval fits chrono");
 
-                let outcome = outcome_for_evidence(&evidence, next_check);
+                let outcome = self.outcome_for_evidence(&lease, &evidence, next_check);
 
                 complete_with_evidence(&self.pool, &lease, &evidence, outcome).await
             }
@@ -275,9 +324,57 @@ impl VerificationWorker {
         }
     }
 
+    fn outcome_for_evidence(
+        &self,
+        lease: &crate::jobs::JobLease,
+        evidence: &crate::verification::DeploymentEvidence,
+        next_check: chrono::DateTime<Utc>,
+    ) -> JobOutcome {
+        let failure_message = evidence
+            .failure
+            .as_ref()
+            .map(|failure| failure.message.clone())
+            .unwrap_or_else(|| "verification observation must be retried".to_string());
+        match evidence.state {
+            crate::verification::ObservationState::Pending => self.retry_decision(
+                lease,
+                AttemptOutcome::Poll(PollReason::TransactionPending),
+                failure_message,
+            ),
+            crate::verification::ObservationState::Included => self.retry_decision(
+                lease,
+                AttemptOutcome::Poll(PollReason::AwaitingConfirmations),
+                failure_message,
+            ),
+            crate::verification::ObservationState::Unavailable
+            | crate::verification::ObservationState::Reorged => self.retry_decision(
+                lease,
+                AttemptOutcome::Failure {
+                    class: FailureClass::Transient,
+                    retry_after: None,
+                },
+                failure_message,
+            ),
+            crate::verification::ObservationState::Confirmed
+            | crate::verification::ObservationState::Spent
+            | crate::verification::ObservationState::Failed => {
+                base_outcome_for_evidence(evidence, next_check)
+            }
+        }
+    }
+
     fn outcome_for_rpc_error(&self, lease: &crate::jobs::JobLease, error: &RpcError) -> JobOutcome {
         let class = match error {
-            RpcError::GenesisMismatch { .. } | RpcError::Observation(_) => FailureClass::Permanent,
+            RpcError::GenesisMismatch { .. } => FailureClass::Permanent,
+            RpcError::Observation(error) => match error {
+                EvidenceError::BlockAboveTip
+                | EvidenceError::InconsistentBlockIdentity
+                | EvidenceError::InconsistentConfirmations => FailureClass::Transient,
+                EvidenceError::ZeroConfirmations
+                | EvidenceError::ConfirmationOverflow
+                | EvidenceError::UnsupportedVersion
+                | EvidenceError::InvalidTimestamps => FailureClass::Permanent,
+            },
             RpcError::Http { status, .. } => reqwest::StatusCode::from_u16(*status)
                 .ok()
                 .and_then(FailureClass::from_http_status)
@@ -331,6 +428,13 @@ impl VerificationWorker {
     }
 }
 
+/*
+ * The worker implementation above intentionally owns the shutdown policy:
+ * shutdown stops new claims, while active leased attempts are allowed to
+ * finish and persist their result. Lease expiry remains the recovery path for
+ * a process that is forcibly terminated.
+ */
+
 fn decision_to_job_outcome(decision: RetryDecision, message: String) -> JobOutcome {
     match decision {
         RetryDecision::RetryAfter { delay, .. } => JobOutcome::Retry {
@@ -347,10 +451,17 @@ fn decision_to_job_outcome(decision: RetryDecision, message: String) -> JobOutco
             code: "verification_retry_exhausted".into(),
             message,
         },
-        RetryDecision::Succeeded | RetryDecision::PollAfter { .. } => JobOutcome::Failed {
-            code: "verification_invalid_retry_decision".into(),
-            message,
+        RetryDecision::PollAfter { delay, reason } => JobOutcome::Poll {
+            available_at: Utc::now()
+                + chrono::Duration::from_std(delay).expect("poll delay fits chrono"),
+            code: match reason {
+                PollReason::TransactionPending => "transaction_pending",
+                PollReason::AwaitingConfirmations => "awaiting_confirmations",
+                PollReason::Revalidation => "revalidation",
+            }
+            .into(),
         },
+        RetryDecision::Succeeded => JobOutcome::Succeeded,
     }
 }
 
@@ -361,7 +472,9 @@ mod tests {
     use super::{decision_to_job_outcome, fixed_hash, parse_hash_type};
     use crate::{
         error::AppError,
-        verification::retry::{AttemptOutcome, FailureClass, RetryDecision, RetryPolicy},
+        verification::retry::{
+            AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy,
+        },
         verification::{Hash32, HashType},
     };
 
@@ -413,6 +526,16 @@ mod tests {
         assert!(matches!(
             decision_to_job_outcome(exhausted, "second outage".into()),
             crate::jobs::JobOutcome::DeadLetter { .. }
+        ));
+    }
+
+    #[test]
+    fn polling_decisions_remain_queued_without_failure_budget() {
+        let policy = RetryPolicy::new(1, Duration::from_secs(30)).unwrap();
+        let decision = policy.decide(AttemptOutcome::Poll(PollReason::AwaitingConfirmations), 1);
+        assert!(matches!(
+            decision_to_job_outcome(decision, "still confirming".into()),
+            crate::jobs::JobOutcome::Poll { code, .. } if code == "awaiting_confirmations"
         ));
     }
 

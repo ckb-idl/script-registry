@@ -140,9 +140,10 @@ chain evidence.
   committed registration.
 - [x] Use ownership/fencing checks so an expired worker cannot publish stale
   results after a replacement worker takes over.
-- [ ] Connect `verification/retry.rs` to a running worker's persisted attempt counts and scheduling.
-  Polling is not a failed execution. Exhaustion leaves an unavailable result,
-  never a false assertion that the script is invalid.
+- [x] Connect `verification/retry.rs` to a running worker's persisted attempt
+  counts and scheduling. Polling is not a failed execution; transient
+  unavailable/reorg observations consume the bounded failure budget and are
+  dead-lettered when exhausted.
 - [ ] Preserve failure details and add an explicitly audited dead-letter requeue endpoint.
 - [x] Run the worker independently of request handling and implement graceful
   shutdown and lease-based interruption recovery. Operational metrics and
