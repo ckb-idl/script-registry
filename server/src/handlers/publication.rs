@@ -512,6 +512,9 @@ pub async fn publish_release(
             .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
         enqueue_deployment_verification(&mut transaction, deployment_id).await?;
     }
+    if state.vellum_claims_enabled {
+        crate::vellum::issuance::enqueue(&mut transaction, release_id).await?;
+    }
     let coordinate = format!("{}/{}@{}", namespace.normalized_name, package_name, version);
     record_audit(
         &mut transaction,

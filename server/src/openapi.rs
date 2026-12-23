@@ -17,6 +17,7 @@ use crate::handlers::{
         NamespacePage, PackagePage, PublicArtifactAttachment, PublicDeployment, PublicNamespace,
         PublicPackage, PublicRelease, PublicReleaseDetail, ReleasePage,
     },
+    vellum::{SelectVellumProfile, VellumChoices},
 };
 use crate::{
     error::JsonError,
@@ -24,6 +25,7 @@ use crate::{
         DeploymentRegistrationState, DeploymentVerificationResponse, PageMetadata,
         VerificationFreshness, VerificationState,
     },
+    vellum::VellumProfile,
 };
 
 struct CookieAuthAddon;
@@ -72,6 +74,12 @@ impl Modify for CookieAuthAddon {
         crate::handlers::read::list_releases,
         crate::handlers::read::get_release_by_version,
         crate::handlers::read::get_release,
+        crate::handlers::vellum::choices,
+        crate::handlers::vellum::select_profile,
+        crate::handlers::vellum::clear_profile,
+        crate::handlers::vellum::publisher_profile,
+        crate::handlers::vellum::namespace_owner,
+        crate::handlers::vellum::release_publisher,
     ),
     components(
         schemas(
@@ -97,6 +105,9 @@ impl Modify for CookieAuthAddon {
             PackagePage,
             ReleasePage,
             PublicNamespace,
+            SelectVellumProfile,
+            VellumChoices,
+            VellumProfile,
             PublicPackage,
             PublicRelease,
             PublicReleaseDetail,
@@ -112,3 +123,29 @@ impl Modify for CookieAuthAddon {
     ),
 )]
 pub struct ApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vellum_picker_requires_session_and_display_routes_are_public() {
+        let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let paths = &spec["paths"];
+        for method in ["get", "put", "delete"] {
+            assert!(paths["/auth/me/vellum"][method]["security"][0]["cookieAuth"].is_array());
+        }
+        for path in [
+            "/publishers/{publisher_id}/vellum",
+            "/namespaces/{namespace}/owner/vellum",
+            "/releases/{release_id}/publisher/vellum",
+        ] {
+            let get = &paths[path]["get"];
+            assert!(get["security"].is_null());
+            assert_eq!(
+                get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/VellumProfile"
+            );
+        }
+    }
+}

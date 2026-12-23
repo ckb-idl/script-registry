@@ -26,6 +26,7 @@ use crate::{
         get_namespace, get_package, get_release, get_release_by_version, list_namespaces,
         list_packages, list_releases,
     },
+    handlers::vellum,
     middleware::{rate_limit, request_id, tracing},
     state::AppState,
 };
@@ -33,7 +34,38 @@ use crate::{
 pub fn build_app(state: AppState) -> HttpResult<Router> {
     let cors = crate::middleware::cors::layer(&state.config)?;
 
+    let profiles = Router::new()
+        .route(
+            "/auth/me/vellum",
+            get(vellum::choices)
+                .put(vellum::select_profile)
+                .delete(vellum::clear_profile)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/publishers/{publisher_id}/vellum",
+            get(vellum::publisher_profile),
+        )
+        .route(
+            "/namespaces/{namespace}/owner/vellum",
+            get(vellum::namespace_owner),
+        )
+        .route(
+            "/releases/{release_id}/publisher/vellum",
+            get(vellum::release_publisher),
+        )
+        .layer(axum_middleware::map_response(
+            |mut response: axum::response::Response| async move {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                response
+            },
+        ));
+
     let app = Router::new()
+        .merge(profiles)
         .route("/artifacts/{sha256}", get(get_artifact))
         .route("/artifacts/{sha256}/content", get(get_artifact_content))
         .route("/namespaces", get(list_namespaces).post(create_namespace))
