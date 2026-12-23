@@ -188,12 +188,14 @@ from the latest immutable registry evidence claims, not from a package-wide
 verified flag.
 
 Each deployment verification response also includes `observed_at_unix_secs`,
-`checked_at_unix_secs`, and `freshness`. A deployment with no evidence remains
-`pending`; an RPC outage or expired observation is surfaced as `unavailable`
-with `freshness: stale` or `unknown`. A stale historical success is never
-presented as a current verified status. `idl_binding` is `not_applicable` when
-the release has no IDL and remains pending until the M2 IDL-binding verifier
-records evidence.
+`checked_at_unix_secs`, and `freshness`. Freshness is calculated from the age
+of the latest claim evidence independently of that claim's status: a recent RPC
+failure may therefore be `unavailable` with `freshness: fresh`, while expired
+evidence is reported as `stale` (or `unknown` when no usable check time exists).
+A deployment with no evidence remains `pending`, and a stale historical
+success is never presented as a current verified status. `idl_binding` is
+`not_applicable` when the release has no IDL and remains pending until the M2
+IDL-binding verifier records evidence.
 
 Artifact content responses use the stored media type, an ETag equal to the
 digest, and `Content-Disposition: attachment`. The server verifies database

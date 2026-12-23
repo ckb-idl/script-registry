@@ -1,9 +1,9 @@
 # M1 Publication-Core Data Model
 
-For the agreed successor lifecycle (required executable, optional deployments,
-and later deployment registration), see the
-[M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md). This document retains
-the M1/current schema rules until the forward migration is implemented.
+For the current lifecycle (required executable, optional deployments, and
+post-publication deployment registration), see the
+[M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md). This document
+describes the current forward-migrated schema.
 
 This document defines the PostgreSQL model for issue #7. M1 records
 authenticated publisher declarations and immutable release bytes. It does not
@@ -70,8 +70,9 @@ same transaction.
 The API publishes a release, its optional deployment reference(s), and its
 artifact attachments in one transaction. A deferred constraint requires exactly
 one executable attachment and permits a release with no deployment reference.
-The current API still accepts deployment declarations during publication; a
-later M2 endpoint will register deployments after publication.
+Deployment references can also be registered after publication through
+`POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments`;
+exact replays are idempotent.
 
 ## IDL, manifest, and no-IDL releases
 

@@ -14,6 +14,7 @@ use script_registry_server::{
     app::build_app, auth::session::create_session, state::AppState, vellum::VellumEndpoint,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -79,12 +80,35 @@ fn client(state: &AppState) -> Router {
 }
 
 async fn publish(app: &Router, session: &str, version: &str, tag: u8, expected: u16) -> Value {
+    let executable = b"vellum test executable";
+    let executable_sha256 = format!("0x{}", hex::encode(Sha256::digest(executable)));
+    let uploaded = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/namespaces/ckb_idl/artifacts")
+                .header("content-type", "application/octet-stream")
+                .header("x-artifact-kind", "executable")
+                .header("cookie", format!("registry_session={session}"))
+                .body(Body::from(executable.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        uploaded.status(),
+        StatusCode::CREATED,
+        "POST executable artifact"
+    );
     request(
         app,
         "POST",
         "/namespaces/ckb_idl/packages/simple_lock/releases",
         session,
-        json!({"version":version,"metadata":{},"artifacts":[],"deployments":[{
+        json!({"version":version,"metadata":{},"artifacts":[{
+            "sha256": executable_sha256, "role":"executable", "filename":"simple_lock"
+        }],"deployments":[{
             "network":"ckb_testnet","transaction_hash": format!("0x{}",hex::encode([tag;32])),
             "output_index":0,"hash_type":"data","code_hash":format!("0x{}", "64".repeat(32))
         }]}),

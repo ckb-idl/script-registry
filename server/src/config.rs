@@ -420,18 +420,17 @@ fn parse_rpc_urls(name: &str, value: &str) -> Result<Vec<reqwest::Url>, AppError
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| {
-            let url = reqwest::Url::parse(value).map_err(|error| {
-                AppError::Config(format!("{name} contains invalid URL '{value}': {error}"))
-            })?;
+            let url = reqwest::Url::parse(value)
+                .map_err(|_| AppError::Config(format!("{name} contains an invalid URL")))?;
 
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err(AppError::Config(format!(
-                    "{name} URL '{value}' must use http or https and include a host"
+                    "{name} URL must use http or https and include a host"
                 )));
             }
             if !url.username().is_empty() || url.password().is_some() {
                 return Err(AppError::Config(format!(
-                    "{name} URL '{value}' must not contain credentials"
+                    "{name} URL must not contain credentials"
                 )));
             }
 
@@ -581,7 +580,9 @@ mod tests {
     #[test]
     fn rejects_invalid_network_urls() {
         assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "not-a-url").is_err());
-        assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "https://user:secret@example.com").is_err());
+        let error = parse_rpc_urls("CKB_TESTNET_RPC_URLS", "https://user:secret@example.com")
+            .expect_err("credentials must be rejected");
+        assert!(!error.to_string().contains("secret"));
         assert!(parse_rpc_urls("CKB_TESTNET_RPC_URLS", "https://testnet.ckbapp.dev/").is_ok());
     }
 

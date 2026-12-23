@@ -59,3 +59,12 @@ CREATE INDEX verification_jobs_expired_lease_idx
 
 CREATE INDEX verification_job_attempts_job_idx
     ON verification_job_attempts (job_id, attempt_number DESC);
+
+-- Deployments resolved by the M2 lifecycle migration predate this job table.
+-- Enqueue each resolvable deployment exactly once so the worker can establish
+-- its initial evidence; unresolved legacy references remain out of scope.
+INSERT INTO verification_jobs (deployment_reference_id)
+SELECT id
+FROM deployment_references
+WHERE executable_artifact_id IS NOT NULL
+ON CONFLICT (deployment_reference_id) DO NOTHING;

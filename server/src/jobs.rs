@@ -151,6 +151,19 @@ pub async fn claim_next(
         AppError::ServiceUnavailable("claimed verification job has no lease token".to_string())
     })?;
     let attempt_number = job.attempt_count;
+    // A reclaimed lease belongs to a new attempt. Close the abandoned attempt
+    // before recording its replacement so durable history reflects the worker
+    // interruption instead of leaving two attempts running forever.
+    sqlx::query(
+        "UPDATE verification_job_attempts \
+         SET state = 'failed'::verification_attempt_state, finished_at = now(), \
+             outcome_code = 'lease_expired', error_message = 'lease expired before completion' \
+         WHERE job_id = $1 AND state = 'running'::verification_attempt_state",
+    )
+    .bind(job.id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
     sqlx::query(
         "INSERT INTO verification_job_attempts (job_id, attempt_number, state) \
          VALUES ($1, $2, 'running')",
@@ -388,6 +401,21 @@ pub fn outcome_for_evidence(
     evidence: &DeploymentEvidence,
     available_at: DateTime<Utc>,
 ) -> JobOutcome {
+    if matches!(
+        evidence.state,
+        ObservationState::Confirmed | ObservationState::Spent
+    ) && evidence.failure.as_ref().is_some_and(|failure| {
+        matches!(
+            failure.code.as_str(),
+            "executable_mismatch" | "script_identity_mismatch"
+        )
+    }) {
+        let failure = evidence.failure.as_ref().expect("checked above");
+        return JobOutcome::Failed {
+            code: failure.code.clone(),
+            message: failure.message.clone(),
+        };
+    }
     match evidence.state {
         ObservationState::Pending => JobOutcome::Poll {
             available_at,
@@ -410,20 +438,23 @@ pub fn outcome_for_evidence(
                 .map(|failure| failure.message.clone())
                 .unwrap_or_else(|| "observation must be retried".into()),
         },
-        ObservationState::Included
-        | ObservationState::Confirmed
-        | ObservationState::Spent
-        | ObservationState::Failed => JobOutcome::Succeeded,
+        ObservationState::Included => JobOutcome::Poll {
+            available_at,
+            code: "awaiting_confirmations".into(),
+        },
+        ObservationState::Confirmed | ObservationState::Spent | ObservationState::Failed => {
+            JobOutcome::Succeeded
+        }
     }
 }
 
 fn claim_statuses(evidence: &DeploymentEvidence) -> [(&'static str, &'static str); 3] {
     let inclusion = match evidence.state {
-        ObservationState::Included | ObservationState::Confirmed | ObservationState::Spent => {
-            "verified"
+        ObservationState::Confirmed | ObservationState::Spent => "verified",
+        ObservationState::Included | ObservationState::Pending | ObservationState::Unavailable => {
+            "unavailable"
         }
         ObservationState::Failed | ObservationState::Reorged => "failed",
-        ObservationState::Pending | ObservationState::Unavailable => "unavailable",
     };
     let identity = if evidence.failure.as_ref().is_some_and(|failure| {
         matches!(
@@ -543,5 +574,63 @@ mod tests {
             ),)[1],
             ("deployment_identity", "failed")
         );
+        assert_eq!(
+            claim_statuses(&evidence(
+                ObservationState::Included,
+                Some(CellStatus::Live),
+                None
+            )),
+            [
+                ("deployment_inclusion", "unavailable"),
+                ("deployment_identity", "verified"),
+                ("deployment_liveness", "verified"),
+            ]
+        );
+        assert_eq!(
+            claim_statuses(&evidence(
+                ObservationState::Confirmed,
+                Some(CellStatus::Live),
+                Some("executable_mismatch"),
+            )),
+            [
+                ("deployment_inclusion", "verified"),
+                ("deployment_identity", "failed"),
+                ("deployment_liveness", "verified"),
+            ]
+        );
+    }
+
+    #[test]
+    fn included_observations_poll_until_confirmed() {
+        let available_at = Utc::now();
+        assert!(matches!(
+            outcome_for_evidence(
+                &evidence(ObservationState::Included, Some(CellStatus::Live), None),
+                available_at,
+            ),
+            JobOutcome::Poll { code, .. } if code == "awaiting_confirmations"
+        ));
+        assert!(matches!(
+            outcome_for_evidence(
+                &evidence(
+                    ObservationState::Included,
+                    Some(CellStatus::Live),
+                    Some("executable_mismatch"),
+                ),
+                available_at,
+            ),
+            JobOutcome::Poll { code, .. } if code == "awaiting_confirmations"
+        ));
+        assert!(matches!(
+            outcome_for_evidence(
+                &evidence(
+                    ObservationState::Confirmed,
+                    Some(CellStatus::Live),
+                    Some("executable_mismatch"),
+                ),
+                available_at,
+            ),
+            JobOutcome::Failed { code, .. } if code == "executable_mismatch"
+        ));
     }
 }

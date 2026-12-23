@@ -100,7 +100,9 @@ struct RpcRequest<'a> {
 
 #[derive(Debug, Deserialize)]
 struct RpcEnvelope {
-    result: Option<Value>,
+    // `None` means the JSON member was omitted; `Some(None)` is an explicit
+    // JSON null, which CKB uses to report a transaction that is not known.
+    result: Option<Option<Value>>,
     error: Option<RpcErrorBody>,
 }
 
@@ -170,11 +172,14 @@ impl CkbRpcClient {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let preferred = *self.verified_endpoint.lock().expect("endpoint mutex");
-        let mut indexes = Vec::with_capacity(self.endpoints.len());
         if let Some(index) = preferred {
-            indexes.push(index);
+            // Once genesis has selected an endpoint, keep the entire
+            // observation on that node. Falling back mid-observation would
+            // mix chain views while retaining a single provenance label.
+            return self.call_endpoint(index, method, params).await;
         }
-        indexes.extend((0..self.endpoints.len()).filter(|index| Some(*index) != preferred));
+        let mut indexes = Vec::with_capacity(self.endpoints.len());
+        indexes.extend(0..self.endpoints.len());
         let mut last_error = None;
         for index in indexes {
             if Some(index) != preferred {
@@ -197,7 +202,10 @@ impl CkbRpcClient {
                 }
             }
             match self.call_endpoint(index, method, params.clone()).await {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    *self.verified_endpoint.lock().expect("endpoint mutex") = Some(index);
+                    return Ok(value);
+                }
                 Err(error) => last_error = Some(error),
             }
         }
@@ -252,10 +260,13 @@ impl CkbRpcClient {
                 message: format!("{} ({})", sanitize(error.message), error.code),
             });
         }
-        envelope.result.ok_or_else(|| RpcError::Malformed {
-            endpoint: endpoint_name,
-            message: "response omitted both result and error".into(),
-        })
+        match envelope.result {
+            Some(result) => Ok(result.unwrap_or(Value::Null)),
+            None => Err(RpcError::Malformed {
+                endpoint: endpoint_name,
+                message: "response omitted both result and error".into(),
+            }),
+        }
     }
 
     pub async fn tip(&self) -> Result<ChainTip, RpcError> {
@@ -298,9 +309,14 @@ impl CkbRpcClient {
                 .and_then(Value::as_str)
                 .ok_or_else(|| malformed("tx_status omitted status"))?
                 .into(),
-            block_hash: status.get("block_hash").map(parse_hash_value).transpose()?,
+            block_hash: status
+                .get("block_hash")
+                .filter(|value| !value.is_null())
+                .map(parse_hash_value)
+                .transpose()?,
             block_number: status
                 .get("block_number")
+                .filter(|value| !value.is_null())
                 .map(|value| parse_hex_u64(value, "block number"))
                 .transpose()?,
             reason: status
@@ -488,13 +504,11 @@ pub async fn observe_deployment(
         evidence.observed_code_hash = Some(Hash32(observed));
         evidence.observed_hash_type = Some(target.hash_type);
         if bytes != executable {
-            evidence.state = ObservationState::Failed;
             evidence.failure = Some(failure(
                 "executable_mismatch",
                 "live cell bytes do not match the published executable artifact",
             ));
         } else if Hash32(observed) != target.declared_code_hash {
-            evidence.state = ObservationState::Failed;
             evidence.failure = Some(failure(
                 "script_identity_mismatch",
                 "resolved cell identity does not match the registered deployment",
@@ -698,6 +712,24 @@ mod tests {
     fn endpoint_identifier_is_non_secret() {
         let url = Url::parse("https://example.invalid/private/rpc").unwrap();
         assert_eq!(endpoint_identifier(&url), "example.invalid");
+    }
+
+    #[test]
+    fn rpc_envelope_distinguishes_missing_and_null_results() {
+        let missing: RpcEnvelope = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+        }))
+        .unwrap();
+        assert!(missing.result.is_none());
+
+        let explicit_null: RpcEnvelope = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": null,
+        }))
+        .unwrap();
+        assert_eq!(explicit_null.result, Some(None));
     }
 
     #[tokio::test]
