@@ -104,12 +104,32 @@ pub enum VerificationState {
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationFreshness {
+    Fresh,
+    Stale,
+    Unknown,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentRegistrationState {
+    None,
+    Registered,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeploymentVerificationResponse {
     pub status: VerificationState,
     pub deployment_inclusion: VerificationState,
     pub deployment_identity: VerificationState,
     pub deployment_liveness: VerificationState,
     pub idl_binding: VerificationState,
+    /// Unix seconds from the latest registry observation, if one exists.
+    pub observed_at_unix_secs: Option<u64>,
+    /// Unix seconds when the latest registry observation was checked.
+    pub checked_at_unix_secs: Option<u64>,
+    pub freshness: VerificationFreshness,
 }
 
 pub fn m1_pending_verification(has_idl: bool) -> DeploymentVerificationResponse {
@@ -123,6 +143,9 @@ pub fn m1_pending_verification(has_idl: bool) -> DeploymentVerificationResponse 
         } else {
             VerificationState::NotApplicable
         },
+        observed_at_unix_secs: None,
+        checked_at_unix_secs: None,
+        freshness: VerificationFreshness::Unknown,
     }
 }
 
@@ -134,7 +157,10 @@ fn invalid_cursor() -> AppError {
 mod tests {
     use uuid::Uuid;
 
-    use super::{Cursor, PageQuery, PageRequest, VerificationState, m1_pending_verification};
+    use super::{
+        Cursor, DeploymentRegistrationState, PageQuery, PageRequest, VerificationFreshness,
+        VerificationState, m1_pending_verification,
+    };
 
     #[test]
     fn cursor_round_trips_without_exposing_an_offset() {
@@ -189,6 +215,14 @@ mod tests {
         assert!(matches!(
             m1_pending_verification(false).idl_binding,
             VerificationState::NotApplicable
+        ));
+        assert!(matches!(
+            m1_pending_verification(false).freshness,
+            VerificationFreshness::Unknown
+        ));
+        assert!(matches!(
+            DeploymentRegistrationState::None,
+            DeploymentRegistrationState::None
         ));
     }
 }

@@ -9,8 +9,9 @@ use crate::handlers::{
     health::{HealthResponse, ReadyResponse},
     publication::{
         ArtifactResponse, CreateNamespaceRequest, CreatePackageRequest, DeploymentInput,
-        GrantPublisherRequest, MembershipResponse, NamespaceResponse, PackageResponse,
-        PublishReleaseRequest, ReleaseArtifactInput, ReleaseResponse,
+        DeploymentResponse, GrantPublisherRequest, MembershipResponse, NamespaceResponse,
+        PackageResponse, PublishReleaseRequest, RegisterDeploymentRequest, ReleaseArtifactInput,
+        ReleaseResponse,
     },
     read::{
         NamespacePage, PackagePage, PublicArtifactAttachment, PublicDeployment, PublicNamespace,
@@ -20,7 +21,10 @@ use crate::handlers::{
 };
 use crate::{
     error::JsonError,
-    read::{DeploymentVerificationResponse, PageMetadata, VerificationState},
+    read::{
+        DeploymentRegistrationState, DeploymentVerificationResponse, PageMetadata,
+        VerificationFreshness, VerificationState,
+    },
     vellum::VellumProfile,
 };
 
@@ -62,6 +66,7 @@ impl Modify for CookieAuthAddon {
         crate::handlers::publication::revoke_publisher,
         crate::handlers::publication::upload_artifact,
         crate::handlers::publication::publish_release,
+        crate::handlers::publication::register_deployment,
         crate::handlers::read::list_namespaces,
         crate::handlers::read::get_namespace,
         crate::handlers::read::list_packages,
@@ -84,6 +89,7 @@ impl Modify for CookieAuthAddon {
             CreateNamespaceRequest,
             CreatePackageRequest,
             DeploymentInput,
+            DeploymentResponse,
             GrantPublisherRequest,
             GitHubAuthorizationResponse,
             HealthResponse,
@@ -94,6 +100,7 @@ impl Modify for CookieAuthAddon {
             ReadyResponse,
             ReleaseArtifactInput,
             ReleaseResponse,
+            RegisterDeploymentRequest,
             NamespacePage,
             PackagePage,
             ReleasePage,
@@ -109,6 +116,8 @@ impl Modify for CookieAuthAddon {
             JsonError,
             PageMetadata,
             DeploymentVerificationResponse,
+            DeploymentRegistrationState,
+            VerificationFreshness,
             VerificationState,
         )
     ),

@@ -2,15 +2,17 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::{
     error::{AppError, HttpResult},
     read::{
-        Cursor, DeploymentVerificationResponse, PageMetadata, PageQuery, PageRequest,
-        m1_pending_verification,
+        Cursor, DeploymentRegistrationState, DeploymentVerificationResponse, PageMetadata,
+        PageQuery, PageRequest, VerificationFreshness, VerificationState, m1_pending_verification,
     },
     state::AppState,
 };
@@ -38,6 +40,7 @@ pub struct PublicRelease {
     pub summary: Option<String>,
     pub idl_sha256: Option<String>,
     pub binding_manifest_sha256: Option<String>,
+    pub deployment_registration: DeploymentRegistrationState,
 }
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PublicArtifactAttachment {
@@ -66,6 +69,7 @@ pub struct PublicReleaseDetail {
     pub metadata: serde_json::Value,
     pub idl_sha256: Option<String>,
     pub binding_manifest_sha256: Option<String>,
+    pub deployment_registration: DeploymentRegistrationState,
     pub artifacts: Vec<PublicArtifactAttachment>,
     pub deployments: Vec<PublicDeployment>,
 }
@@ -200,6 +204,23 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
         .find(|a| a.role == "binding_manifest")
         .map(|a| hex_digest(&a.artifact_sha256));
     let deployments=sqlx::query_as::<_,DeploymentRow>("SELECT deployment_references.id, networks.slug AS network, transaction_hash, output_index, declared_hash_type::text AS hash_type, declared_code_hash AS code_hash FROM deployment_references INNER JOIN networks ON networks.id=deployment_references.network_id WHERE release_id=$1 ORDER BY deployment_references.created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
+    let deployment_registration = if deployments.is_empty() {
+        DeploymentRegistrationState::None
+    } else {
+        DeploymentRegistrationState::Registered
+    };
+    let mut public_deployments = Vec::with_capacity(deployments.len());
+    for d in deployments {
+        public_deployments.push(PublicDeployment {
+            id: d.id,
+            network: d.network,
+            transaction_hash: hex_digest(&d.transaction_hash),
+            output_index: d.output_index,
+            hash_type: d.hash_type,
+            code_hash: hex_digest(&d.code_hash),
+            verification: deployment_verification(state, d.id, has_idl).await?,
+        });
+    }
     Ok(PublicReleaseDetail {
         id: row.id,
         namespace: row.namespace,
@@ -210,6 +231,7 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
         metadata: row.metadata,
         idl_sha256: idl,
         binding_manifest_sha256: manifest,
+        deployment_registration,
         artifacts: artifacts
             .into_iter()
             .map(|a| PublicArtifactAttachment {
@@ -218,18 +240,7 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
                 filename: a.filename,
             })
             .collect(),
-        deployments: deployments
-            .into_iter()
-            .map(|d| PublicDeployment {
-                id: d.id,
-                network: d.network,
-                transaction_hash: hex_digest(&d.transaction_hash),
-                output_index: d.output_index,
-                hash_type: d.hash_type,
-                code_hash: hex_digest(&d.code_hash),
-                verification: m1_pending_verification(has_idl),
-            })
-            .collect(),
+        deployments: public_deployments,
     })
 }
 fn namespace_page(mut rows: Vec<NamespaceRow>, limit: u16) -> NamespacePage {
@@ -294,6 +305,7 @@ async fn release_page(
             summary: r.summary,
             idl_sha256: d.idl_sha256,
             binding_manifest_sha256: d.binding_manifest_sha256,
+            deployment_registration: d.deployment_registration,
         });
     }
     Ok(ReleasePage {
@@ -375,4 +387,198 @@ struct DeploymentRow {
     output_index: i64,
     hash_type: String,
     code_hash: Vec<u8>,
+}
+
+const VERIFICATION_FRESHNESS_SECS: u64 = 60 * 60;
+
+#[derive(Debug, FromRow)]
+struct VerificationClaimRow {
+    claim_type: String,
+    status: String,
+    evidence: serde_json::Value,
+    observed_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+async fn deployment_verification(
+    state: &AppState,
+    deployment_id: Uuid,
+    has_idl: bool,
+) -> HttpResult<DeploymentVerificationResponse> {
+    let claims = sqlx::query_as::<_, VerificationClaimRow>(
+        "SELECT DISTINCT ON (claim_type) claim_type::text AS claim_type, status::text AS status, evidence, observed_at, expires_at \
+         FROM verification_claims \
+         WHERE deployment_reference_id = $1 AND issuer = 'registry'::verification_claim_issuer \
+         ORDER BY claim_type, recorded_at DESC, id DESC",
+    )
+    .bind(deployment_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(AppError::from)?;
+    if claims.is_empty() {
+        return Ok(m1_pending_verification(has_idl));
+    }
+
+    let mut latest = HashMap::new();
+    for claim in claims {
+        latest.entry(claim.claim_type.clone()).or_insert(claim);
+    }
+    let newest = latest.values().max_by_key(|claim| claim.observed_at);
+    let now = Utc::now();
+    let (observed_at_unix_secs, checked_at_unix_secs) = newest
+        .map(|claim| {
+            let observed = timestamp_secs(claim.observed_at);
+            (Some(observed), Some(claim_checked_at_unix_secs(claim)))
+        })
+        .unwrap_or((None, None));
+    let freshness = if latest.values().any(|claim| claim_is_stale(claim, now)) {
+        VerificationFreshness::Stale
+    } else {
+        VerificationFreshness::Fresh
+    };
+    let state_for = |claim_type: &str, default: VerificationState| {
+        let Some(claim) = latest.get(claim_type) else {
+            return default;
+        };
+        let state = claim_state(&claim.status);
+        if claim_is_stale(claim, now) && matches!(state, VerificationState::Verified) {
+            VerificationState::Unavailable
+        } else {
+            state
+        }
+    };
+    let deployment_inclusion = state_for("deployment_inclusion", VerificationState::Pending);
+    let deployment_identity = state_for("deployment_identity", VerificationState::Pending);
+    let deployment_liveness = state_for("deployment_liveness", VerificationState::Pending);
+    let idl_binding = if has_idl {
+        state_for("idl_binding", VerificationState::Pending)
+    } else {
+        VerificationState::NotApplicable
+    };
+    let status = aggregate_status([
+        &deployment_inclusion,
+        &deployment_identity,
+        &deployment_liveness,
+        &idl_binding,
+    ]);
+    Ok(DeploymentVerificationResponse {
+        status,
+        deployment_inclusion,
+        deployment_identity,
+        deployment_liveness,
+        idl_binding,
+        observed_at_unix_secs,
+        checked_at_unix_secs,
+        freshness,
+    })
+}
+
+fn timestamp_secs(value: DateTime<Utc>) -> u64 {
+    u64::try_from(value.timestamp()).unwrap_or(0)
+}
+
+fn claim_checked_at_unix_secs(claim: &VerificationClaimRow) -> u64 {
+    claim
+        .evidence
+        .get("checked_at_unix_secs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| timestamp_secs(claim.observed_at))
+}
+
+fn verification_age_secs(now_unix_secs: i64, checked_at_unix_secs: u64) -> u64 {
+    now_unix_secs
+        .saturating_sub(i64::try_from(checked_at_unix_secs).unwrap_or(i64::MAX))
+        .max(0) as u64
+}
+
+fn claim_is_stale(claim: &VerificationClaimRow, now: DateTime<Utc>) -> bool {
+    verification_age_secs(now.timestamp(), claim_checked_at_unix_secs(claim))
+        > VERIFICATION_FRESHNESS_SECS
+        || claim.expires_at.is_some_and(|expires| expires < now)
+}
+
+fn claim_state(status: &str) -> VerificationState {
+    match status {
+        "verified" => VerificationState::Verified,
+        "failed" => VerificationState::Failed,
+        "unavailable" => VerificationState::Unavailable,
+        _ => VerificationState::Unavailable,
+    }
+}
+
+fn aggregate_status(states: [&VerificationState; 4]) -> VerificationState {
+    if states
+        .iter()
+        .any(|state| matches!(state, VerificationState::Failed))
+    {
+        VerificationState::Failed
+    } else if states
+        .iter()
+        .any(|state| matches!(state, VerificationState::Unavailable))
+    {
+        VerificationState::Unavailable
+    } else if states
+        .iter()
+        .any(|state| matches!(state, VerificationState::Pending))
+    {
+        VerificationState::Pending
+    } else {
+        VerificationState::Verified
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_statuses_are_mapped_without_inventing_values() {
+        assert!(matches!(
+            claim_state("verified"),
+            VerificationState::Verified
+        ));
+        assert!(matches!(claim_state("failed"), VerificationState::Failed));
+        assert!(matches!(
+            claim_state("unexpected"),
+            VerificationState::Unavailable
+        ));
+    }
+
+    #[test]
+    fn aggregate_status_prioritizes_failure_then_unavailability_then_pending() {
+        assert!(matches!(
+            aggregate_status([
+                &VerificationState::Verified,
+                &VerificationState::Failed,
+                &VerificationState::Verified,
+                &VerificationState::NotApplicable,
+            ]),
+            VerificationState::Failed
+        ));
+        assert!(matches!(
+            aggregate_status([
+                &VerificationState::Verified,
+                &VerificationState::Unavailable,
+                &VerificationState::Verified,
+                &VerificationState::NotApplicable,
+            ]),
+            VerificationState::Unavailable
+        ));
+        assert!(matches!(
+            aggregate_status([
+                &VerificationState::Verified,
+                &VerificationState::Pending,
+                &VerificationState::Verified,
+                &VerificationState::NotApplicable,
+            ]),
+            VerificationState::Pending
+        ));
+    }
+
+    #[test]
+    fn future_check_times_have_zero_age() {
+        assert_eq!(verification_age_secs(100, 200), 0);
+        assert_eq!(verification_age_secs(5_000, 1_000), 4_000);
+        assert!(verification_age_secs(5_000, 1_000) > VERIFICATION_FRESHNESS_SECS);
+    }
 }

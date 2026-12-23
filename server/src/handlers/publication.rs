@@ -4,6 +4,10 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
+use ckb_idl_cli::{
+    hash::{ckb_data_hash, hex_prefixed},
+    manifest::BindingManifest,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,6 +20,7 @@ use crate::{
         authorization::{require_namespace_permission, require_namespace_permission_locked},
     },
     error::{AppError, HttpResult},
+    jobs::enqueue_deployment_verification,
     publication::{
         audit_metadata, normalized_identifier, normalized_version, optional_text, record_audit,
         required_text, sha256_bytes,
@@ -75,7 +80,7 @@ pub struct PublishReleaseRequest {
     pub release_notes: Option<String>,
     #[serde(default = "empty_metadata")]
     pub metadata: serde_json::Value,
-    pub deployments: Vec<DeploymentInput>,
+    pub deployments: Option<Vec<DeploymentInput>>,
     #[serde(default)]
     pub artifacts: Vec<ReleaseArtifactInput>,
 }
@@ -96,6 +101,13 @@ pub struct ReleaseArtifactInput {
     pub filename: String,
 }
 
+#[derive(Debug, Clone)]
+struct NormalizedReleaseArtifact {
+    digest: [u8; 32],
+    role: String,
+    filename: String,
+}
+
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ArtifactResponse {
     pub sha256: String,
@@ -111,6 +123,30 @@ pub struct ReleaseResponse {
     pub package: String,
     pub artifact_count: usize,
     pub deployment_count: usize,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct RegisterDeploymentRequest {
+    pub executable_sha256: String,
+    pub network: String,
+    pub transaction_hash: String,
+    pub output_index: u32,
+    pub hash_type: String,
+    pub code_hash: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct DeploymentResponse {
+    pub id: Uuid,
+    pub release_id: Uuid,
+    pub executable_sha256: String,
+    pub network: String,
+    pub transaction_hash: String,
+    pub output_index: u32,
+    pub hash_type: String,
+    pub code_hash: String,
+    pub registered_by_publisher_id: Uuid,
+    pub registration_kind: String,
 }
 
 #[utoipa::path(
@@ -390,11 +426,28 @@ pub async fn publish_release(
             "metadata must be a JSON object".to_string(),
         ));
     }
-    if request.deployments.is_empty() {
+    let deployments = request.deployments.unwrap_or_default();
+    let mut attachments = Vec::with_capacity(request.artifacts.len());
+    for attachment in &request.artifacts {
+        let digest = sha256_bytes("artifact sha256", &attachment.sha256)?;
+        let role = parse_artifact_role(&attachment.role)?.to_string();
+        validate_filename(&attachment.filename)?;
+        attachments.push(NormalizedReleaseArtifact {
+            digest,
+            role,
+            filename: attachment.filename.clone(),
+        });
+    }
+    let executable_count = attachments
+        .iter()
+        .filter(|attachment| attachment.role == "executable")
+        .count();
+    if executable_count != 1 {
         return Err(AppError::UnprocessableEntity(
-            "at least one deployment is required".to_string(),
+            "exactly one executable artifact is required".to_string(),
         ));
     }
+    validate_binding_manifest_consistency(&state, &attachments).await?;
     let mut transaction = state.db.begin().await.map_err(AppError::from)?;
     require_namespace_permission_locked(
         &mut transaction,
@@ -403,9 +456,46 @@ pub async fn publish_release(
         NamespacePermission::Publish,
     )
     .await?;
+    for attachment in &attachments {
+        let metadata: Option<(String, String)> = sqlx::query_as(
+            "SELECT kind::text, canonicalization::text FROM artifacts WHERE sha256 = $1",
+        )
+        .bind(attachment.digest.to_vec())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        let Some((kind, canonicalization)) = metadata else {
+            return Err(AppError::UnprocessableEntity(
+                "release references an artifact that is not stored".to_string(),
+            ));
+        };
+        if kind != attachment.role {
+            return Err(AppError::UnprocessableEntity(
+                "release artifact role does not match stored artifact kind".to_string(),
+            ));
+        }
+        if matches!(attachment.role.as_str(), "idl" | "binding_manifest")
+            && canonicalization != "rfc8785"
+        {
+            return Err(AppError::UnprocessableEntity(
+                "IDL and binding manifest attachments require RFC 8785 canonicalization"
+                    .to_string(),
+            ));
+        }
+    }
     let release_id: Uuid = sqlx::query_scalar("INSERT INTO releases (package_id, published_by_publisher_id, normalized_version, summary, release_notes, metadata) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id")
         .bind(package_id).bind(publisher.publisher_id).bind(&version).bind(&summary).bind(&release_notes).bind(&request.metadata).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
-    for deployment in &request.deployments {
+    for attachment in &attachments {
+        sqlx::query("INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, $3::artifact_role, $4)")
+            .bind(release_id)
+            .bind(attachment.digest.to_vec())
+            .bind(&attachment.role)
+            .bind(&attachment.filename)
+            .execute(&mut *transaction)
+            .await
+            .map_err(AppError::from)?;
+    }
+    for deployment in &deployments {
         let network = normalized_identifier("network", &deployment.network)?;
         let network_id: Uuid = sqlx::query_scalar("SELECT id FROM networks WHERE slug = $1")
             .bind(network)
@@ -418,15 +508,9 @@ pub async fn publish_release(
         let transaction_hash = sha256_bytes("transaction_hash", &deployment.transaction_hash)?;
         let code_hash = sha256_bytes("code_hash", &deployment.code_hash)?;
         let hash_type = parse_hash_type(&deployment.hash_type)?;
-        sqlx::query("INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, $5::ckb_hash_type, $6)")
-            .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).execute(&mut *transaction).await.map_err(AppError::from)?;
-    }
-    for attachment in &request.artifacts {
-        let digest = sha256_bytes("artifact sha256", &attachment.sha256)?;
-        let role = parse_artifact_role(&attachment.role)?;
-        validate_filename(&attachment.filename)?;
-        sqlx::query("INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, $3::artifact_role, $4)")
-            .bind(release_id).bind(digest.to_vec()).bind(role).bind(&attachment.filename).execute(&mut *transaction).await.map_err(AppError::from)?;
+        let deployment_id: Uuid = sqlx::query_scalar("INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, $5::ckb_hash_type, $6) RETURNING id")
+            .bind(release_id).bind(network_id).bind(transaction_hash.to_vec()).bind(i64::from(deployment.output_index)).bind(hash_type).bind(code_hash.to_vec()).fetch_one(&mut *transaction).await.map_err(AppError::from)?;
+        enqueue_deployment_verification(&mut transaction, deployment_id).await?;
     }
     if state.vellum_claims_enabled {
         crate::vellum::issuance::enqueue(&mut transaction, release_id).await?;
@@ -449,9 +533,264 @@ pub async fn publish_release(
             version,
             package: format!("{}/{}", namespace.normalized_name, package_name),
             artifact_count: request.artifacts.len(),
-            deployment_count: request.deployments.len(),
+            deployment_count: deployments.len(),
         }),
     ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/namespaces/{namespace}/packages/{package}/releases/{version}/deployments",
+    params(("namespace" = String, Path), ("package" = String, Path), ("version" = String, Path)),
+    request_body = RegisterDeploymentRequest,
+    security(("cookieAuth" = [])),
+    responses((status = 201, body = DeploymentResponse), (status = 200, body = DeploymentResponse), (status = 401), (status = 403), (status = 404), (status = 409), (status = 422))
+)]
+pub async fn register_deployment(
+    State(state): State<AppState>,
+    publisher: AuthenticatedPublisher,
+    Path((namespace_name, package_name, version)): Path<(String, String, String)>,
+    Json(request): Json<RegisterDeploymentRequest>,
+) -> HttpResult<(StatusCode, Json<DeploymentResponse>)> {
+    let namespace_name = normalized_identifier("namespace", &namespace_name)?;
+    let package_name = normalized_identifier("package", &package_name)?;
+    let version = normalized_version(&version)?;
+    let network = normalized_identifier("network", &request.network)?;
+    let executable_sha256 = sha256_bytes("executable_sha256", &request.executable_sha256)?;
+    let transaction_hash = sha256_bytes("transaction_hash", &request.transaction_hash)?;
+    let code_hash = sha256_bytes("code_hash", &request.code_hash)?;
+    let hash_type = parse_hash_type(&request.hash_type)?;
+
+    let mut transaction = state.db.begin().await.map_err(AppError::from)?;
+    let release: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT releases.id, namespaces.id FROM releases \
+         INNER JOIN packages ON packages.id = releases.package_id \
+         INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+         WHERE namespaces.normalized_name = $1 \
+           AND packages.normalized_name = $2 \
+           AND releases.normalized_version = $3 \
+           AND packages.archived_at IS NULL \
+         FOR UPDATE OF releases",
+    )
+    .bind(&namespace_name)
+    .bind(&package_name)
+    .bind(&version)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let Some((release_id, namespace_id)) = release else {
+        return Err(AppError::NotFound("release was not found".to_string()));
+    };
+    let membership_role: Option<String> = sqlx::query_scalar(
+        "SELECT namespace_memberships.role::text FROM namespace_memberships \
+         INNER JOIN publishers ON publishers.id = namespace_memberships.publisher_id \
+         WHERE namespace_memberships.namespace_id = $1 \
+           AND namespace_memberships.publisher_id = $2 \
+           AND publishers.status = 'active'::publisher_status",
+    )
+    .bind(namespace_id)
+    .bind(publisher.publisher_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let registration_kind = if membership_role
+        .as_deref()
+        .is_some_and(|role| matches!(role, "owner" | "publisher"))
+    {
+        "publisher"
+    } else {
+        "community"
+    };
+
+    let network_id: Uuid = sqlx::query_scalar("SELECT id FROM networks WHERE slug = $1")
+        .bind(&network)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(AppError::from)?
+        .ok_or_else(|| {
+            AppError::UnprocessableEntity("deployment network is not registered".to_string())
+        })?;
+    let executable_artifact_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM release_artifacts \
+         WHERE release_id = $1 AND artifact_sha256 = $2 AND role = 'executable'",
+    )
+    .bind(release_id)
+    .bind(executable_sha256.to_vec())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(|| {
+        AppError::UnprocessableEntity(
+            "executable_sha256 must identify this release's executable artifact".to_string(),
+        )
+    })?;
+
+    let existing: Option<(Uuid, Uuid, Vec<u8>, i64, String, Vec<u8>, Uuid, String)> =
+        sqlx::query_as(
+        "SELECT id, executable_artifact_id, transaction_hash, output_index, declared_hash_type::text, declared_code_hash, registered_by_publisher_id, registration_kind::text FROM deployment_references \
+         WHERE release_id = $1 AND network_id = $2 AND transaction_hash = $3 AND output_index = $4",
+    )
+    .bind(release_id)
+    .bind(network_id)
+    .bind(transaction_hash.to_vec())
+    .bind(i64::from(request.output_index))
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    if let Some((
+        id,
+        stored_executable_id,
+        stored_transaction_hash,
+        stored_output_index,
+        stored_hash_type,
+        stored_code_hash,
+        registered_by_publisher_id,
+        stored_registration_kind,
+    )) = existing
+    {
+        if stored_executable_id != executable_artifact_id
+            || stored_transaction_hash != transaction_hash.to_vec()
+            || stored_output_index != i64::from(request.output_index)
+            || stored_hash_type != hash_type
+            || stored_code_hash != code_hash.to_vec()
+        {
+            return Err(AppError::Conflict(
+                "deployment registration conflicts with existing immutable state".to_string(),
+            ));
+        }
+        transaction.commit().await.map_err(AppError::from)?;
+        return Ok((
+            StatusCode::OK,
+            Json(DeploymentResponse {
+                id,
+                release_id,
+                executable_sha256: format!("0x{}", hex::encode(executable_sha256)),
+                network,
+                transaction_hash: format!("0x{}", hex::encode(transaction_hash)),
+                output_index: request.output_index,
+                hash_type: hash_type.to_string(),
+                code_hash: format!("0x{}", hex::encode(code_hash)),
+                registered_by_publisher_id,
+                registration_kind: stored_registration_kind,
+            }),
+        ));
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO deployment_references \
+         (release_id, network_id, executable_artifact_id, transaction_hash, output_index, declared_hash_type, declared_code_hash, registered_by_publisher_id, registration_kind) \
+         VALUES ($1, $2, $3, $4, $5, $6::ckb_hash_type, $7, $8, $9::deployment_registration_kind) RETURNING id",
+    )
+    .bind(release_id)
+    .bind(network_id)
+    .bind(executable_artifact_id)
+    .bind(transaction_hash.to_vec())
+    .bind(i64::from(request.output_index))
+    .bind(hash_type)
+    .bind(code_hash.to_vec())
+    .bind(publisher.publisher_id)
+    .bind(registration_kind)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    enqueue_deployment_verification(&mut transaction, id).await?;
+    record_audit(
+        &mut transaction,
+        publisher.publisher_id,
+        "deployment_registered",
+        "deployment_reference",
+        id.to_string(),
+        serde_json::json!({
+            "release_id": release_id,
+            "network": network,
+            "transaction_hash": format!("0x{}", hex::encode(transaction_hash)),
+            "output_index": request.output_index,
+            "registration_kind": registration_kind,
+        }),
+    )
+    .await?;
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(DeploymentResponse {
+            id,
+            release_id,
+            executable_sha256: format!("0x{}", hex::encode(executable_sha256)),
+            network,
+            transaction_hash: format!("0x{}", hex::encode(transaction_hash)),
+            output_index: request.output_index,
+            hash_type: hash_type.to_string(),
+            code_hash: format!("0x{}", hex::encode(code_hash)),
+            registered_by_publisher_id: publisher.publisher_id,
+            registration_kind: registration_kind.to_string(),
+        }),
+    ))
+}
+
+async fn validate_binding_manifest_consistency(
+    state: &AppState,
+    attachments: &[NormalizedReleaseArtifact],
+) -> HttpResult<()> {
+    let Some(manifest) = attachments
+        .iter()
+        .find(|attachment| attachment.role == "binding_manifest")
+    else {
+        return Ok(());
+    };
+    let idl = attachments
+        .iter()
+        .find(|attachment| attachment.role == "idl")
+        .ok_or_else(|| {
+            AppError::UnprocessableEntity(
+                "a binding manifest requires an IDL attachment".to_string(),
+            )
+        })?;
+    let executable = attachments
+        .iter()
+        .find(|attachment| attachment.role == "executable")
+        .expect("executable count was validated before manifest checks");
+    let service = ArtifactService::new(
+        state.storage.clone(),
+        state.db.clone(),
+        ArtifactLimits::default(),
+    );
+    let manifest_bytes = service
+        .retrieve(manifest.digest)
+        .await
+        .map_err(artifact_error)?
+        .bytes;
+    let manifest = BindingManifest::from_canonical_bytes(&manifest_bytes).map_err(|error| {
+        AppError::UnprocessableEntity(format!("invalid binding manifest: {error}"))
+    })?;
+    let idl_digest = hex_prefixed(idl.digest);
+    if manifest.idl_sha256 != idl_digest {
+        return Err(AppError::UnprocessableEntity(
+            "binding manifest IDL digest does not match the attached IDL".to_string(),
+        ));
+    }
+    if manifest.idl_file != idl.filename || manifest.executable_file != executable.filename {
+        return Err(AppError::UnprocessableEntity(
+            "binding manifest filenames do not match the attached artifacts".to_string(),
+        ));
+    }
+    let executable_bytes = service
+        .retrieve(executable.digest)
+        .await
+        .map_err(artifact_error)?
+        .bytes;
+    let expected_bound_hash = hex_prefixed(ckb_data_hash(&executable_bytes));
+    if manifest.bound_code_data_ckb_hash != expected_bound_hash {
+        return Err(AppError::UnprocessableEntity(
+            "binding manifest executable hash does not match the attached executable".to_string(),
+        ));
+    }
+    let expected_length = u64::try_from(executable_bytes.len()).expect("usize fits u64");
+    if manifest.bound_code_data_bytes != expected_length {
+        return Err(AppError::UnprocessableEntity(
+            "binding manifest executable length does not match the attached executable".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 async fn load_namespace(state: &AppState, name: &str) -> HttpResult<NamespaceRow> {

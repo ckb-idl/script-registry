@@ -107,6 +107,12 @@ container also needs reachable PostgreSQL and Redis configured through its
 environment. The API binds to port `3000`, uses a health check, and handles
 SIGTERM for graceful shutdown.
 
+The same image contains the independent verification worker. Launch it with
+`--entrypoint worker --no-healthcheck`; the image health check is intentionally
+the API-only `GET /health` probe and is not valid for a worker process. The
+worker initializes pending migrations, validates the configured network identity,
+and then claims verification jobs.
+
 For a build behind a TLS-inspecting proxy, supply a trusted combined CA bundle
 as the optional BuildKit secret `proxy_ca`:
 

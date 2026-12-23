@@ -1,14 +1,15 @@
-use std::{env, fs, net::IpAddr, sync::Arc};
+use std::{env, fs, net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
+    Router,
     body::{Body, to_bytes},
+    extract::Json,
     http::{Request, StatusCode},
+    routing::post,
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
-use script_registry_server::auth::{
-    NamespacePermission, authorization::require_namespace_permission,
-};
 use script_registry_server::db::database;
+use script_registry_server::jobs::{JobOutcome, claim_next, complete};
 use script_registry_server::{
     artifacts::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
@@ -18,7 +19,13 @@ use script_registry_server::{
     auth::{GitHubIdentity, PublisherStatus, publishers::upsert_github_publisher},
     storage::{ArtifactStorageError, artifact_path, get_exact},
 };
-use serde_json::json;
+use script_registry_server::{
+    auth::{NamespacePermission, authorization::require_namespace_permission},
+    config::{CkbConfig, CkbNetworkConfig},
+    rpc::CkbRpcClient,
+    verification_worker::VerificationWorker,
+};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
 use tower::ServiceExt;
@@ -51,8 +58,28 @@ fn test_redis_url() -> Option<String> {
     env::var("TEST_REDIS_URL").ok()
 }
 
+fn test_ckb_config() -> CkbConfig {
+    let bytes = [0u8; 32];
+    let testnet_config = CkbNetworkConfig {
+        slug: "testnet".to_string(),
+        display_name: "ckb_testnet".to_string(),
+        genesis_hash: bytes,
+        rpc_urls: Vec::new(),
+        request_timeout: Duration::from_secs(10),
+        max_concurrency: 3,
+        poll_interval: Duration::from_secs(2),
+        required_confirmations: 3,
+        reorg_recheck_depth: 4,
+        max_retry_attempts: 5,
+    };
+    CkbConfig {
+        testnet: testnet_config,
+    }
+}
+
 fn test_config() -> Config {
     Config {
+        ckb: test_ckb_config(),
         node_env: NodeEnv::Development,
         port: 3000,
         db_host: "127.0.0.1".to_string(),
@@ -82,6 +109,9 @@ fn test_config() -> Config {
         cors_origin: "*".to_string(),
         app_version: "test".to_string(),
         jobs_redis_db: 2,
+        verification_worker_id: "test-worker".to_string(),
+        verification_lease_secs: 60,
+        verification_worker_concurrency: 1,
     }
 }
 
@@ -122,6 +152,112 @@ fn artifact_storage_key(sha256: &[u8]) -> String {
     format!("sha256/{}/{}/{}", &hex[..2], &hex[2..4], hex)
 }
 
+async fn pending_ckb_rpc(Json(request): Json<Value>) -> Json<Value> {
+    let method = request["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "get_block_hash" if request["params"][0] == "0x0" => {
+            Value::String(format!("0x{}", "33".repeat(32)))
+        }
+        "get_block_hash" => Value::String(format!("0x{}", "11".repeat(32))),
+        "get_tip_block_number" => Value::String("0x1".into()),
+        "get_transaction" => json!({
+            "transaction": {},
+            "tx_status": { "status": "pending" }
+        }),
+        _ => Value::Null,
+    };
+    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+}
+
+// Run within the existing suite: separate tests must not race its schema reset.
+async fn network_bootstrap_preserves_identity(pool: &PgPool) {
+    use script_registry_server::error::AppError;
+
+    let mut network = test_ckb_config().testnet;
+    network.slug = "bootstrap_testnet".to_string();
+    network.display_name = "Bootstrap test network".to_string();
+    network.genesis_hash = [0x77; 32];
+
+    database::ensure_network(pool, &network)
+        .await
+        .expect("first startup creates the network");
+    let original: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(original.1, network.display_name);
+    assert_eq!(original.2, network.genesis_hash.to_vec());
+
+    database::ensure_network(pool, &network)
+        .await
+        .expect("matching existing identity is reusable");
+    let repeated: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(repeated, original, "restart must preserve the network row");
+
+    let mut mismatch = network.clone();
+    mismatch.genesis_hash = [0x88; 32];
+    let error = database::ensure_network(pool, &mismatch)
+        .await
+        .expect_err("a conflicting configured genesis must fail startup");
+    assert!(matches!(error, AppError::Config(ref message) if message.contains(&network.slug)));
+
+    let mut alias = network.clone();
+    alias.slug = "bootstrap_alias".to_string();
+    let error = database::ensure_network(pool, &alias)
+        .await
+        .expect_err("one genesis cannot acquire another network identity");
+    assert!(matches!(error, AppError::Conflict(_)));
+    let alias_count: i64 = sqlx::query_scalar("SELECT count(*) FROM networks WHERE slug = $1")
+        .bind(&alias.slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        alias_count, 0,
+        "rejected bootstrap must not insert an alias"
+    );
+    let preserved: (Uuid, String, Vec<u8>) =
+        sqlx::query_as("SELECT id, display_name, genesis_hash FROM networks WHERE slug = $1")
+            .bind(&network.slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        preserved, original,
+        "failed bootstrap must preserve identity"
+    );
+
+    let mut concurrent = network.clone();
+    concurrent.slug = "bootstrap_concurrent".to_string();
+    concurrent.genesis_hash = [0x99; 32];
+    let (first, second) = tokio::join!(
+        database::ensure_network(pool, &concurrent),
+        database::ensure_network(pool, &concurrent),
+    );
+    first.expect("first concurrent startup succeeds");
+    second.expect("second concurrent startup succeeds");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM networks WHERE slug = $1")
+        .bind(&concurrent.slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "concurrent startups must share one identity");
+
+    sqlx::query("DELETE FROM networks WHERE slug IN ($1, $2)")
+        .bind(&network.slug)
+        .bind(&concurrent.slug)
+        .execute(pool)
+        .await
+        .expect("remove unreferenced bootstrap fixtures");
+}
+
 #[tokio::test]
 async fn m1_schema_enforces_publication_boundaries() {
     let Some(database_url) = test_database_url() else {
@@ -133,6 +269,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         .await
         .expect("connect test database");
     reset_database(&pool).await;
+    network_bootstrap_preserves_identity(&pool).await;
 
     let publisher_id = Uuid::new_v4();
     let namespace_id = Uuid::new_v4();
@@ -182,6 +319,15 @@ async fn m1_schema_enforces_publication_boundaries() {
     .execute(&mut *transaction)
     .await
     .expect("insert network");
+    let executable_hash = vec![0x66_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&executable_hash)
+    .bind(artifact_storage_key(&executable_hash))
+    .execute(&mut *transaction)
+    .await
+    .expect("insert executable artifact");
     sqlx::query(
         "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, $4)",
     )
@@ -192,6 +338,14 @@ async fn m1_schema_enforces_publication_boundaries() {
     .execute(&mut *transaction)
     .await
     .expect("insert release");
+    sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', 'simple_lock')",
+    )
+    .bind(release_id)
+    .bind(&executable_hash)
+    .execute(&mut *transaction)
+    .await
+    .expect("attach executable artifact");
     sqlx::query(
         "INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash) VALUES ($1, $2, $3, $4, 'data', $5)",
     )
@@ -411,6 +565,25 @@ async fn m1_schema_enforces_publication_boundaries() {
             .expect("serve package request");
         assert_eq!(created_package.status(), StatusCode::CREATED);
 
+        let executable_bytes = b"publication executable";
+        let executable_sha256 = format!("0x{}", hex::encode(Sha256::digest(executable_bytes)));
+        let uploaded_executable = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/artifacts")
+                    .header("content-type", "application/octet-stream")
+                    .header("x-artifact-kind", "executable")
+                    .header("x-artifact-sha256", &executable_sha256)
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(executable_bytes.to_vec()))
+                    .expect("build executable upload"),
+            )
+            .await
+            .expect("serve executable upload");
+        assert_eq!(uploaded_executable.status(), StatusCode::CREATED);
+
         let uploaded_bytes = b"publication endpoint artifact";
         let uploaded_sha256 = format!("0x{}", hex::encode(Sha256::digest(uploaded_bytes)));
         let uploaded_artifact = build_app(auth_state.clone())
@@ -441,6 +614,10 @@ async fn m1_schema_enforces_publication_boundaries() {
                 "code_hash": format!("0x{}", "22".repeat(32))
             }],
             "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }, {
                 "sha256": uploaded_sha256,
                 "role": "other",
                 "filename": "artifact.bin"
@@ -460,6 +637,360 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve release request");
         assert_eq!(published_release.status(), StatusCode::CREATED);
+        let initial_deployment_id: Uuid = sqlx::query_scalar(
+            "SELECT deployment_references.id FROM deployment_references \
+             INNER JOIN releases ON releases.id = deployment_references.release_id \
+             INNER JOIN packages ON packages.id = releases.package_id \
+             INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+             WHERE namespaces.normalized_name = 'publish_test' \
+               AND packages.normalized_name = 'simple_lock' \
+               AND releases.normalized_version = '1.0.0'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("find initial deployment");
+        let initial_release_id: Uuid =
+            sqlx::query_scalar("SELECT release_id FROM deployment_references WHERE id = $1")
+                .bind(initial_deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("find initial release");
+        for claim_type in [
+            "deployment_inclusion",
+            "deployment_identity",
+            "deployment_liveness",
+        ] {
+            sqlx::query(
+                "INSERT INTO verification_claims \
+                 (release_id, deployment_reference_id, claim_type, status, issuer, evidence) \
+                 VALUES ($1, $2, $3::verification_claim_type, 'verified', 'registry', $4)",
+            )
+            .bind(initial_release_id)
+            .bind(initial_deployment_id)
+            .bind(claim_type)
+            .bind(json!({
+                "checked_at_unix_secs": chrono::Utc::now().timestamp() as u64
+            }))
+            .execute(&pool)
+            .await
+            .expect("insert initial verification claim");
+        }
+        let initial_job_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE deployment_reference_id = $1",
+        )
+        .bind(initial_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count initial verification jobs");
+        assert_eq!(initial_job_count, 1, "publication schedules one job");
+
+        let no_deployment_release = json!({
+            "version": "1.0.2",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }]
+        });
+        let no_deployment_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(no_deployment_release.to_string()))
+                    .expect("build no-deployment release request"),
+            )
+            .await
+            .expect("serve no-deployment release request");
+        assert_eq!(no_deployment_response.status(), StatusCode::CREATED);
+        let no_deployment_id: Uuid = sqlx::query_scalar(
+            "SELECT releases.id FROM releases \
+             INNER JOIN packages ON packages.id = releases.package_id \
+             INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+             WHERE namespaces.normalized_name = 'publish_test' \
+               AND packages.normalized_name = 'simple_lock' \
+               AND releases.normalized_version = '1.0.2'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("find no-deployment release");
+        let no_deployment_job_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs jobs INNER JOIN deployment_references deployments ON deployments.id = jobs.deployment_reference_id WHERE deployments.release_id = $1",
+        )
+        .bind(no_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count no-deployment jobs");
+        assert_eq!(
+            no_deployment_job_count, 0,
+            "undeployed release schedules no job"
+        );
+
+        let deployment_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "66".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "77".repeat(32))
+        });
+        let registered_deployment = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(deployment_registration.to_string()))
+                    .expect("build deployment registration"),
+            )
+            .await
+            .expect("serve deployment registration");
+        assert_eq!(registered_deployment.status(), StatusCode::CREATED);
+        let registered_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(registered_deployment.into_body(), usize::MAX)
+                .await
+                .expect("read registered deployment"),
+        )
+        .expect("decode registered deployment");
+        let registered_id = registered_body["id"].clone();
+
+        let replayed_deployment = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(deployment_registration.to_string()))
+                    .expect("build replayed deployment registration"),
+            )
+            .await
+            .expect("serve replayed deployment registration");
+        assert_eq!(replayed_deployment.status(), StatusCode::OK);
+        let replayed_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(replayed_deployment.into_body(), usize::MAX)
+                .await
+                .expect("read replayed deployment"),
+        )
+        .expect("decode replayed deployment");
+        assert_eq!(replayed_body["id"], registered_id);
+
+        let conflicting_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "66".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "88".repeat(32))
+        });
+        let conflicting_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(conflicting_registration.to_string()))
+                    .expect("build conflicting deployment registration"),
+            )
+            .await
+            .expect("serve conflicting deployment registration");
+        assert_eq!(conflicting_response.status(), StatusCode::CONFLICT);
+
+        let community_release = json!({
+            "version": "1.0.4",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": executable_sha256,
+                "role": "executable",
+                "filename": "simple_lock"
+            }]
+        });
+        let community_release_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(community_release.to_string()))
+                    .expect("build community release request"),
+            )
+            .await
+            .expect("serve community release request");
+        assert_eq!(community_release_response.status(), StatusCode::CREATED);
+        let community_registration = json!({
+            "executable_sha256": executable_sha256,
+            "network": "ckb_testnet",
+            "transaction_hash": format!("0x{}", "99".repeat(32)),
+            "output_index": 0,
+            "hash_type": "data",
+            "code_hash": format!("0x{}", "aa".repeat(32))
+        });
+        let community_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.4/deployments")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={active_session}"))
+                    .body(Body::from(community_registration.to_string()))
+                    .expect("build community deployment registration"),
+            )
+            .await
+            .expect("serve community deployment registration");
+        assert_eq!(community_response.status(), StatusCode::CREATED);
+        let community_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(community_response.into_body(), usize::MAX)
+                .await
+                .expect("read community registration"),
+        )
+        .expect("decode community registration");
+        assert_eq!(community_body["registration_kind"], "community");
+        assert_eq!(
+            community_body["registered_by_publisher_id"],
+            github_account.publisher_id.to_string()
+        );
+        let queued_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
+            .fetch_one(&pool)
+            .await
+            .expect("count queued verification jobs");
+        assert_eq!(queued_jobs, 3, "each registered deployment has one job");
+
+        let first_lease = claim_next(&pool, "test-worker-1", Duration::from_secs(1))
+            .await
+            .expect("claim first verification job")
+            .expect("a queued job exists");
+        sqlx::query("UPDATE verification_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+            .bind(first_lease.job.id)
+            .execute(&pool)
+            .await
+            .expect("expire first worker lease");
+        let recovered_lease = claim_next(&pool, "test-worker-2", Duration::from_secs(30))
+            .await
+            .expect("recover expired verification job")
+            .expect("expired job is claimable");
+        assert_eq!(recovered_lease.job.id, first_lease.job.id);
+        assert_eq!(
+            recovered_lease.attempt_number,
+            first_lease.attempt_number + 1
+        );
+        assert!(matches!(
+            complete(&pool, &first_lease, JobOutcome::Succeeded).await,
+            Err(script_registry_server::error::AppError::Conflict(_))
+        ));
+        complete(
+            &pool,
+            &recovered_lease,
+            JobOutcome::DeadLetter {
+                code: "test_exhausted".to_string(),
+                message: "test dead-letter transition".to_string(),
+            },
+        )
+        .await
+        .expect("complete recovered job as dead letter");
+        let dead_letter_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE id = $1 AND state = 'dead_letter'",
+        )
+        .bind(recovered_lease.job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("count dead-letter job");
+        assert_eq!(dead_letter_count, 1);
+
+        let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock CKB RPC");
+        let rpc_address = rpc_listener.local_addr().expect("read mock RPC address");
+        let rpc_server = tokio::spawn(async move {
+            axum::serve(
+                rpc_listener,
+                Router::new().route("/", post(pending_ckb_rpc)),
+            )
+            .await
+            .expect("serve mock CKB RPC");
+        });
+        let worker_network = CkbNetworkConfig {
+            slug: "ckb_testnet".to_string(),
+            display_name: "CKB Testnet".to_string(),
+            genesis_hash: [0x33; 32],
+            rpc_urls: vec![reqwest::Url::parse(&format!("http://{rpc_address}/")).unwrap()],
+            request_timeout: Duration::from_secs(2),
+            max_concurrency: 1,
+            poll_interval: Duration::from_secs(1),
+            required_confirmations: 1,
+            reorg_recheck_depth: 1,
+            max_retry_attempts: 3,
+        };
+        let worker_rpc =
+            Arc::new(CkbRpcClient::new(&worker_network).expect("create mock RPC client"));
+        let worker_artifacts = Arc::new(ArtifactService::new(
+            auth_state.storage.clone(),
+            pool.clone(),
+            Default::default(),
+        ));
+        let worker = VerificationWorker::new(
+            pool.clone(),
+            worker_artifacts,
+            worker_rpc,
+            worker_network,
+            "integration-worker".to_string(),
+            Duration::from_secs(30),
+            1,
+        )
+        .expect("create integration worker");
+        worker
+            .run_once()
+            .await
+            .expect("process pending worker jobs");
+        let pending_jobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE state = 'queued' AND attempt_count > 0",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count pending worker jobs");
+        assert!(
+            pending_jobs > 0,
+            "pending RPC observations must be requeued"
+        );
+        rpc_server.abort();
+
+        let missing_executable_release = json!({
+            "version": "1.0.3",
+            "metadata": {},
+            "artifacts": [{
+                "sha256": uploaded_sha256,
+                "role": "other",
+                "filename": "artifact.bin"
+            }]
+        });
+        let missing_executable_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(missing_executable_release.to_string()))
+                    .expect("build missing-executable release request"),
+            )
+            .await
+            .expect("serve missing-executable release request");
+        assert_eq!(
+            missing_executable_response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
 
         let public_release = build_app(auth_state.clone())
             .expect("build app")
@@ -481,6 +1012,15 @@ async fn m1_schema_enforces_publication_boundaries() {
         assert_eq!(
             public_release["deployments"][0]["verification"]["idl_binding"],
             "not_applicable"
+        );
+        assert_eq!(public_release["deployment_registration"], "registered");
+        assert_eq!(
+            public_release["deployments"][0]["verification"]["status"],
+            "verified"
+        );
+        assert_eq!(
+            public_release["deployments"][0]["verification"]["freshness"],
+            "fresh"
         );
 
         let public_artifact = build_app(auth_state.clone())
@@ -531,7 +1071,7 @@ async fn m1_schema_enforces_publication_boundaries() {
             .await
             .expect("serve IDL upload");
         assert_eq!(idl_upload.status(), StatusCode::CREATED);
-        let idl_release = json!({"version":"1.0.1","metadata":{},"deployments":[{"network":"ckb_testnet","transaction_hash":format!("0x{}", "44".repeat(32)),"output_index":0,"hash_type":"data","code_hash":format!("0x{}", "55".repeat(32))}],"artifacts":[{"sha256":idl_sha256,"role":"idl","filename":"idl.json"}]});
+        let idl_release = json!({"version":"1.0.1","metadata":{},"deployments":[{"network":"ckb_testnet","transaction_hash":format!("0x{}", "44".repeat(32)),"output_index":0,"hash_type":"data","code_hash":format!("0x{}", "55".repeat(32))}],"artifacts":[{"sha256":executable_sha256,"role":"executable","filename":"simple_lock"},{"sha256":idl_sha256,"role":"idl","filename":"idl.json"}]});
         let idl_published = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -593,7 +1133,51 @@ async fn m1_schema_enforces_publication_boundaries() {
         )
         .expect("decode second page");
         assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
-        assert!(second["page"]["next_cursor"].is_null());
+        let second_cursor = second["page"]["next_cursor"]
+            .as_str()
+            .expect("second page cursor");
+        let third = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={second_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build third page"),
+            )
+            .await
+            .expect("serve third page");
+        let third: serde_json::Value = serde_json::from_slice(
+            &to_bytes(third.into_body(), usize::MAX)
+                .await
+                .expect("read third page"),
+        )
+        .expect("decode third page");
+        assert_ne!(second["items"][0]["id"], third["items"][0]["id"]);
+        let third_cursor = third["page"]["next_cursor"]
+            .as_str()
+            .expect("third page cursor");
+        let fourth = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={third_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build fourth page"),
+            )
+            .await
+            .expect("serve fourth page");
+        let fourth: serde_json::Value = serde_json::from_slice(
+            &to_bytes(fourth.into_body(), usize::MAX)
+                .await
+                .expect("read fourth page"),
+        )
+        .expect("decode fourth page");
+        assert_ne!(third["items"][0]["id"], fourth["items"][0]["id"]);
+        assert!(fourth["page"]["next_cursor"].is_null());
         let bad_limit = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -783,27 +1367,130 @@ async fn m1_schema_enforces_publication_boundaries() {
         "moving an owner must still preserve an owner for the old namespace"
     );
 
+    let no_deployment_artifact = vec![0x67_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&no_deployment_artifact)
+    .bind(artifact_storage_key(&no_deployment_artifact))
+    .execute(&pool)
+    .await
+    .expect("insert no-deployment executable artifact");
+    let no_deployment_release_id = Uuid::new_v4();
     let mut transaction = pool.begin().await.expect("begin no-deployment transaction");
     sqlx::query(
-        "INSERT INTO releases (package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, '0.2.0')",
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.2.0')",
     )
+    .bind(no_deployment_release_id)
     .bind(package_id)
     .bind(publisher_id)
     .execute(&mut *transaction)
     .await
     .expect("insert release without deployment");
-    assert!(
-        transaction.commit().await.is_err(),
-        "a release without a deployment reference must fail at commit"
-    );
-    let rolled_back_release: i64 = sqlx::query_scalar(
+    sqlx::query(
+        "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', 'legacy_lock')",
+    )
+    .bind(no_deployment_release_id)
+    .bind(&no_deployment_artifact)
+    .execute(&mut *transaction)
+    .await
+    .expect("attach no-deployment executable");
+    transaction
+        .commit()
+        .await
+        .expect("release without deployment is valid when executable exists");
+    let persisted_release: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM releases WHERE package_id = $1 AND normalized_version = '0.2.0'",
     )
     .bind(package_id)
     .fetch_one(&pool)
     .await
-    .expect("check rollback");
-    assert_eq!(rolled_back_release, 0, "failed publication must roll back");
+    .expect("check no-deployment release");
+    assert_eq!(persisted_release, 1, "release without deployment persists");
+
+    let missing_release_id = Uuid::new_v4();
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("begin missing-executable transaction");
+    sqlx::query(
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.3.0')",
+    )
+    .bind(missing_release_id)
+    .bind(package_id)
+    .bind(publisher_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("insert release missing executable");
+    assert!(
+        transaction.commit().await.is_err(),
+        "a release without an executable must fail at commit"
+    );
+
+    let second_executable_hash = vec![0x68_u8; 32];
+    sqlx::query(
+        "INSERT INTO artifacts (sha256, byte_length, media_type, storage_key, kind, canonicalization) VALUES ($1, 2, 'application/octet-stream', $2, 'executable', 'none')",
+    )
+    .bind(&second_executable_hash)
+    .bind(artifact_storage_key(&second_executable_hash))
+    .execute(&pool)
+    .await
+    .expect("insert second executable artifact");
+    let multiple_release_id = Uuid::new_v4();
+    let mut transaction = pool
+        .begin()
+        .await
+        .expect("begin multiple-executable transaction");
+    sqlx::query(
+        "INSERT INTO releases (id, package_id, published_by_publisher_id, normalized_version) VALUES ($1, $2, $3, '0.4.0')",
+    )
+    .bind(multiple_release_id)
+    .bind(package_id)
+    .bind(publisher_id)
+    .execute(&mut *transaction)
+    .await
+    .expect("insert release with multiple executables");
+    for (hash, filename) in [
+        (&executable_hash, "first"),
+        (&second_executable_hash, "second"),
+    ] {
+        sqlx::query(
+            "INSERT INTO release_artifacts (release_id, artifact_sha256, role, filename) VALUES ($1, $2, 'executable', $3)",
+        )
+        .bind(multiple_release_id)
+        .bind(hash)
+        .bind(filename)
+        .execute(&mut *transaction)
+        .await
+        .expect("attach executable artifact");
+    }
+    assert!(
+        transaction.commit().await.is_err(),
+        "a release with multiple executables must fail at commit"
+    );
+
+    let executable_artifact_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM release_artifacts WHERE release_id = $1 AND role = 'executable'",
+    )
+    .bind(release_id)
+    .fetch_one(&pool)
+    .await
+    .expect("find primary executable attachment");
+    let cross_release_deployment = sqlx::query(
+        "INSERT INTO deployment_references (release_id, network_id, transaction_hash, output_index, declared_hash_type, declared_code_hash, executable_artifact_id) VALUES ($1, $2, $3, 99, 'data', $4, $5)",
+    )
+    .bind(no_deployment_release_id)
+    .bind(network_id)
+    .bind(vec![0x12_u8; 32])
+    .bind(vec![0x13_u8; 32])
+    .bind(executable_artifact_id)
+    .execute(&pool)
+    .await
+    .expect_err("deployment cannot reference another release's executable");
+    let Error::Database(cross_release_error) = cross_release_deployment else {
+        panic!("expected a database error for cross-release executable");
+    };
+    assert_eq!(cross_release_error.code().as_deref(), Some("23514"));
 
     let artifact_hash = vec![0x44_u8; 32];
     sqlx::query(

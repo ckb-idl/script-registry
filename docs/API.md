@@ -1,5 +1,13 @@
 # API reference and local authentication testing
 
+The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the
+publication lifecycle. Releases require one executable artifact, while deployment
+references are optional. Deployment registration is available to namespace
+publishers and owners; verification projections are public reads of registry
+evidence and do not grant mutation authority. The independent worker loop is
+implemented as a separate process; live testnet observation remains follow-up
+evidence work.
+
 ## Generated API documentation
 
 The registry publishes its generic API contract in two forms:
@@ -73,7 +81,8 @@ Useful negative checks:
 Public endpoints include health, OpenAPI, Swagger, and OAuth initiation and
 callback. `GET /auth/me` and every publication mutation require the browser
 session. Namespace owners may publish and manage membership; namespace
-publishers may publish but cannot manage membership.
+publishers may publish but cannot manage membership. Verification projections
+are public reads and do not grant publication or membership permissions.
 
 ## Optional Vellum publisher profiles
 
@@ -162,12 +171,31 @@ identity to select a profile.
 | `DELETE /namespaces/{namespace}/members/{publisher_id}` | Owner | Revokes publisher membership; owners cannot be revoked through this route. |
 | `POST /namespaces/{namespace}/packages` | Owner or publisher | Creates a package coordinate. |
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
-| `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release, deployments, and optional attachments. |
+| `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release with one executable, optional IDL/other attachments, and optional deployment declarations. |
+| `POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments` | Authenticated publisher | Registers a publisher or community deployment claim for an existing release; exact replays return `200`. |
 | `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
 | `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
 
 All request and response schemas are available directly in Swagger. A mutation
 requires the same browser session established in the authentication walkthrough.
+Deployment registrations return `registration_kind` as `publisher` for a namespace
+member or `community` for another authenticated publisher. Registration records
+are publisher/community declarations; they are not themselves chain verification
+results. Public release reads expose a separate `deployment_registration` field
+(`none` or `registered`) and each deployment exposes independent inclusion,
+identity, liveness, and optional IDL-binding states. These states are derived
+from the latest immutable registry evidence claims, not from a package-wide
+verified flag.
+
+Each deployment verification response also includes `observed_at_unix_secs`,
+`checked_at_unix_secs`, and `freshness`. Freshness is calculated from the age
+of the latest claim evidence independently of that claim's status: a recent RPC
+failure may therefore be `unavailable` with `freshness: fresh`, while expired
+evidence is reported as `stale` (or `unknown` when no usable check time exists).
+A deployment with no evidence remains `pending`, and a stale historical
+success is never presented as a current verified status. `idl_binding` is
+`not_applicable` when the release has no IDL and remains pending until the M2
+IDL-binding verifier records evidence.
 
 Artifact content responses use the stored media type, an ETag equal to the
 digest, and `Content-Disposition: attachment`. The server verifies database
@@ -196,8 +224,9 @@ Repeat authentication-test steps 1–5 above, then stop before the logout reques
 Keep Swagger open in that same browser; it will include the HttpOnly session
 cookie automatically for the publication requests below.
 
-1. Register a local-only network declaration. M1 records a publisher's
-   declaration; this does not verify a real CKB network or deployment.
+1. Register a local-only network declaration. The registry records a publisher's
+   declaration; chain verification only becomes visible after a verifier records
+   evidence for that deployment.
 
    ```sh
    docker compose exec postgres psql -U registry -d script_registry -c \
@@ -229,10 +258,10 @@ cookie automatically for the publication requests below.
 
    Expect `201`.
 
-4. Execute `POST /namespaces/demo_registry/artifacts`.
+4. Execute `POST /namespaces/demo_registry/artifacts` for the release executable.
 
-   Set `Content-Type: application/octet-stream`, set `X-Artifact-Kind: other`,
-   and submit a small raw body such as `local publication artifact`. The
+   Set `Content-Type: application/octet-stream`, set `X-Artifact-Kind: executable`,
+   and submit a small raw body such as `local publication executable`. The
    `X-Artifact-SHA256` header is optional for this demonstration. Copy the
    returned `sha256` value; it is the exact digest to attach to the release.
 
@@ -240,27 +269,18 @@ cookie automatically for the publication requests below.
    [Artifact Storage Policy](ARTIFACT_STORAGE.md).
 
 5. Execute `POST /namespaces/demo_registry/packages/demo_lock/releases`,
-   replacing `<artifact-sha256>` with the response from the previous step:
+   replacing `<executable-sha256>` with the response from the previous step:
 
    ```json
    {
      "version": "1.0.0",
      "summary": "First local release",
      "metadata": {},
-     "deployments": [
-       {
-         "network": "demo_net",
-         "transaction_hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
-         "output_index": 0,
-         "hash_type": "data",
-         "code_hash": "0x2222222222222222222222222222222222222222222222222222222222222222"
-       }
-     ],
      "artifacts": [
        {
-         "sha256": "<artifact-sha256>",
-         "role": "other",
-         "filename": "demo.bin"
+         "sha256": "<executable-sha256>",
+         "role": "executable",
+         "filename": "demo_lock"
        }
      ]
    }
@@ -276,14 +296,20 @@ cookie automatically for the publication requests below.
 - Namespace and package names must match `^[a-z][a-z0-9_]{0,63}$`.
 - Release versions use semantic versioning.
 - Deployment hashes and artifact digests are `0x`-prefixed, exact 32-byte hex
-  values. Artifact digests specifically use SHA-256; deployment hashes are
-  publisher declarations and are not independently verified in M1.
-- A release must include at least one deployment declaration. Artifact
-  attachments are optional; an IDL and binding manifest are optional too.
+  values. Artifact digests specifically use SHA-256; deployment code hashes use
+  the CKB selector's hash convention and are kept distinct from SHA-256.
+- A release must include exactly one executable attachment. Deployment
+  declarations are optional; an IDL and binding manifest are optional too.
+- A release without deployments is labeled as having no deployment registered;
+  it does not create chain-verification work. Deployment registration after
+  publication creates an immutable deployment declaration; it does not itself
+  prove inclusion, executable identity, confirmations, or liveness.
 - `idl` and `binding_manifest` attachments must reference the matching,
   RFC 8785-canonicalized stored artifact. The database enforces this.
-- M1 stores deployment declarations. It does not verify transaction inclusion,
-  code identity, liveness, or an IDL binding; those are M2 responsibilities.
+- Public reads expose registration separately from verification. Verification
+  evidence includes transaction inclusion, confirmations, executable identity,
+  liveness, observation timestamps, and freshness. Registration alone never
+  implies any of those results.
 - Public namespace, package, release, artifact metadata, and exact-content
   retrieval endpoints are available without authentication. Their pagination
   and response schemas are documented in Swagger.

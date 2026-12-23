@@ -1,5 +1,10 @@
 # M1 Publication-Core Data Model
 
+For the current lifecycle (required executable, optional deployments, and
+post-publication deployment registration), see the
+[M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md). This document
+describes the current forward-migrated schema.
+
 This document defines the PostgreSQL model for issue #7. M1 records
 authenticated publisher declarations and immutable release bytes. It does not
 infer chain truth, interface binding, source verification, or security quality.
@@ -62,10 +67,12 @@ same transaction.
 | Verification claim | UUID | None | Append-only evidence record. |
 | Audit event | UUID | None | Append-only operational history. |
 
-The API publishes a release, its deployment reference(s), and any artifact
-attachments in one transaction. A deferred constraint rejects a committed
-release without at least one deployment reference. This intentionally excludes
-undeployed templates from M1.
+The API publishes a release, its optional deployment reference(s), and its
+artifact attachments in one transaction. A deferred constraint requires exactly
+one executable attachment and permits a release with no deployment reference.
+Deployment references can also be registered after publication through
+`POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments`;
+exact replays are idempotent.
 
 ## IDL, manifest, and no-IDL releases
 
@@ -127,8 +134,8 @@ database and verify:
 1. duplicate namespace/package/version inserts fail;
 2. foreign-key and hash-length violations fail;
 3. a transaction without one namespace owner fails at commit;
-4. a transaction publishing a release without a deployment reference fails at
-   commit;
-5. releases, artifacts, attachments, deployment references, claims, and audit
+4. a transaction publishing a release without an executable fails at commit;
+5. a release with one executable and no deployment reference commits;
+6. releases, artifacts, attachments, deployment references, claims, and audit
    events reject updates and deletes; and
-6. a release without an IDL artifact succeeds.
+7. a release without an IDL artifact succeeds.
