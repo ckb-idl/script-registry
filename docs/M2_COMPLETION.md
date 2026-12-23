@@ -43,7 +43,8 @@ transitions, job claim-status mapping, public verification projection, and
 freshness handling. The `m1_schema` target covers publication before
 deployment, later registration, no-IDL releases, community registration,
 duplicate/conflicting declarations, lease recovery/fencing/dead-letter state,
-public verification projection, and pagination/error responses. Running that
+audited dead-letter requeue, public verification projection, and pagination/error
+responses. Running that
 integration test requires the disposable PostgreSQL/Redis environment described
 in `docs/M1_COMPLETION.md`.
 

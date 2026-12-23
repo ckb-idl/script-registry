@@ -892,21 +892,104 @@ async fn m1_schema_enforces_publication_boundaries() {
         complete(
             &pool,
             &recovered_lease,
+            JobOutcome::Retry {
+                available_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+                code: "test_retry".to_string(),
+                message: "test transient failure".to_string(),
+            },
+        )
+        .await
+        .expect("complete recovered job for retry");
+        let exhausted_lease = claim_next(&pool, "test-worker-3", Duration::from_secs(30))
+            .await
+            .expect("claim retried verification job")
+            .expect("retried job is claimable");
+        complete(
+            &pool,
+            &exhausted_lease,
             JobOutcome::DeadLetter {
                 code: "test_exhausted".to_string(),
                 message: "test dead-letter transition".to_string(),
             },
         )
         .await
-        .expect("complete recovered job as dead letter");
+        .expect("complete retried job as dead letter");
         let dead_letter_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM verification_jobs WHERE id = $1 AND state = 'dead_letter'",
         )
-        .bind(recovered_lease.job.id)
+        .bind(exhausted_lease.job.id)
         .fetch_one(&pool)
         .await
         .expect("count dead-letter job");
         assert_eq!(dead_letter_count, 1);
+        let attempt_states: Vec<String> = sqlx::query_scalar(
+            "SELECT state::text FROM verification_job_attempts WHERE job_id = $1 ORDER BY attempt_number",
+        )
+        .bind(exhausted_lease.job.id)
+        .fetch_all(&pool)
+        .await
+        .expect("read verification attempt history");
+        assert_eq!(attempt_states, vec!["failed", "retry_wait", "dead_letter"]);
+
+        let unauthorized_requeue = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/verification/jobs/{}/requeue",
+                        exhausted_lease.job.id
+                    ))
+                    .header("cookie", format!("registry_session={active_session}"))
+                    .body(Body::empty())
+                    .expect("build unauthorized requeue request"),
+            )
+            .await
+            .expect("serve unauthorized requeue request");
+        assert_eq!(unauthorized_requeue.status(), StatusCode::FORBIDDEN);
+
+        let requeue_response = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/verification/jobs/{}/requeue",
+                        exhausted_lease.job.id
+                    ))
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::empty())
+                    .expect("build authorized requeue request"),
+            )
+            .await
+            .expect("serve authorized requeue request");
+        assert_eq!(requeue_response.status(), StatusCode::NO_CONTENT);
+        let requeued_state: (String, i32) = sqlx::query_as(
+            "SELECT state::text, failed_attempts FROM verification_jobs WHERE id = $1",
+        )
+        .bind(exhausted_lease.job.id)
+        .fetch_one(&pool)
+        .await
+        .expect("read requeued verification job");
+        assert_eq!(requeued_state, ("queued".to_string(), 0));
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE action = 'verification_job_requeued' AND subject_ref = $1",
+        )
+        .bind(exhausted_lease.job.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .expect("count requeue audit event");
+        assert_eq!(audit_count, 1);
+        // Keep this retry fixture out of the later worker pass. claim_next
+        // orders by availability, so an immediately requeued job would update
+        // the earlier public verification claims with the mock pending result.
+        sqlx::query(
+            "UPDATE verification_jobs SET available_at = now() + interval '1 hour' WHERE id = $1",
+        )
+        .bind(exhausted_lease.job.id)
+        .execute(&pool)
+        .await
+        .expect("isolate requeued job from worker pass");
 
         let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

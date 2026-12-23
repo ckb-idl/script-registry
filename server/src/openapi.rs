@@ -74,6 +74,7 @@ impl Modify for CookieAuthAddon {
         crate::handlers::read::list_releases,
         crate::handlers::read::get_release_by_version,
         crate::handlers::read::get_release,
+        crate::handlers::verification::requeue_job,
         crate::handlers::vellum::choices,
         crate::handlers::vellum::select_profile,
         crate::handlers::vellum::clear_profile,

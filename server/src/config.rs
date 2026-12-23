@@ -244,9 +244,10 @@ impl Config {
                 "VERIFICATION_WORKER_ID must contain between 1 and 128 characters".to_string(),
             ));
         }
-        if verification_lease_secs == 0 {
+        if verification_lease_secs <= 5 {
             return Err(AppError::Config(
-                "VERIFICATION_LEASE_SECS must be greater than zero".to_string(),
+                "VERIFICATION_LEASE_SECS must be greater than the worker's five-second completion margin"
+                    .to_string(),
             ));
         }
         if verification_worker_concurrency == 0 {

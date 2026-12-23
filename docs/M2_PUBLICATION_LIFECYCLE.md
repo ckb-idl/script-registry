@@ -144,15 +144,16 @@ chain evidence.
   counts and scheduling. Polling is not a failed execution; transient
   unavailable/reorg observations consume the bounded failure budget and are
   dead-lettered when exhausted.
-- [ ] Preserve failure details and add an explicitly audited dead-letter requeue endpoint.
+- [x] Preserve failure details and add an explicitly audited dead-letter requeue
+  endpoint restricted to the namespace owner.
 - [x] Run the worker independently of request handling and implement graceful
   shutdown and lease-based interruption recovery. Operational metrics and
   deployment supervision remain follow-up work.
 
 Pass condition: scheduling/recovery/exhaustion tests exercise real persisted
 jobs and multiple worker claims, not just pure policy functions. The current
-worker path and lease-recovery integration exist; broader retry-exhaustion and
-shutdown tests remain.
+worker path, lease recovery, retry exhaustion, and audited requeue integration
+exist; process-level signal-shutdown testing remains operational follow-up.
 
 ### 5. Implement bounded RPC access and deployment evidence (#12, #13)
 
@@ -232,17 +233,18 @@ added to #12/#13 here.
 
 ## Current issue assessment
 
-Neither #12 nor #13 is ready for closure. The local checkout has useful policy
-foundations, but those are not a running verification pipeline.
+Issue #12 is implemented in the local checkout and is ready for closure after
+CI/database evidence is attached. Issue #13 remains open for historical reorg
+supersession, scheduled revalidation, and live testnet evidence.
 
 ### #12 — Retryable verification worker and job lifecycle
 
 | Acceptance criterion | Current evidence | Status |
 | --- | --- | --- |
-| Persist jobs, leasing/concurrency, idempotency, retries, attempt history | Retry policy and job-state enums exist; no durable queue/leases/attempt storage or worker | Incomplete |
+| Persist jobs, leasing/concurrency, idempotency, retries, attempt history | PostgreSQL jobs/attempts, leases, fencing, retry policy, worker processing, and audited dead-letter requeue are implemented | Implemented |
 | Configurable testnet RPC, bounded timeouts/resources | `CkbRpcClient` validates genesis, applies request deadlines, bounds response bytes, and keeps endpoint labels non-secret | Implemented |
-| Transient outages are retryable, not successful/permanently false | Pure retry classification and inconclusive reorg handling have tests; no worker/public projection integration | Partial |
-| Duplicate scheduling, interruption/recovery, exhaustion, stale evidence tests | Retry exhaustion is unit-tested; queue/recovery/freshness integration is absent | Partial |
+| Transient outages are retryable, not successful/permanently false | Worker routes unavailable/reorg observations through `RetryPolicy`; pending/included observations remain polling | Implemented |
+| Duplicate scheduling, interruption/recovery, exhaustion, stale evidence tests | M1 integration coverage exercises deduplication, lease recovery/fencing, retry-to-dead-letter, audited requeue, and pending worker processing | Implemented |
 
 ### #13 — Deployment evidence with or without IDL
 

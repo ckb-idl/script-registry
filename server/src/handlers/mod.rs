@@ -4,3 +4,4 @@ pub mod health;
 pub mod publication;
 pub mod read;
 pub mod vellum;
+pub mod verification;

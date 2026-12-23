@@ -27,6 +27,7 @@ use crate::{
         list_packages, list_releases,
     },
     handlers::vellum,
+    handlers::verification::requeue_job,
     middleware::{rate_limit, request_id, tracing},
     state::AppState,
 };
@@ -95,6 +96,7 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
         .route("/auth/github/callback", get(complete_github_login))
         .route("/auth/me", get(current_publisher))
         .route("/auth/logout", post(logout))
+        .route("/verification/jobs/{job_id}/requeue", post(requeue_job))
         .route("/namespaces/{namespace}/members", post(grant_publisher))
         .route(
             "/namespaces/{namespace}/members/{publisher_id}",

@@ -4,7 +4,11 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use sqlx::{FromRow, PgPool};
-use tokio::{sync::watch, task::JoinSet, time::interval};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{interval, timeout},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -12,7 +16,7 @@ use crate::{
     config::CkbNetworkConfig,
     error::{AppError, HttpResult},
     jobs::{
-        JobOutcome, claim_next, complete, complete_with_evidence,
+        JobOutcome, claim_next_for_network, complete, complete_with_evidence,
         outcome_for_evidence as base_outcome_for_evidence,
     },
     rpc::{CkbRpcClient, DeploymentTarget, RpcError, observe_deployment},
@@ -20,6 +24,8 @@ use crate::{
     verification::retry::{AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy},
     verification::{EvidenceError, Hash32, HashType},
 };
+
+const LEASE_COMPLETION_MARGIN: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, FromRow)]
 struct VerificationWorkRow {
@@ -132,9 +138,9 @@ impl VerificationWorker {
                     .to_string(),
             ));
         }
-        if lease_duration.is_zero() || max_concurrency == 0 {
+        if lease_duration <= LEASE_COMPLETION_MARGIN || max_concurrency == 0 {
             return Err(AppError::Config(
-                "verification worker lease and concurrency settings are invalid".to_string(),
+                "verification worker lease must exceed its five-second completion margin and concurrency must be positive".to_string(),
             ));
         }
         let retry_policy = RetryPolicy::try_from(&network).map_err(|error| {
@@ -213,7 +219,12 @@ impl VerificationWorker {
                         stop_claiming = changed.is_err() || *shutdown.borrow();
                     }
 
-                    result = claim_next(&self.pool, &self.worker_id, self.lease_duration) => {
+                    result = claim_next_for_network(
+                        &self.pool,
+                        &self.worker_id,
+                        self.lease_duration,
+                        Some(&self.network.slug),
+                    ) => {
                         let Some(lease) = result? else {
                             break;
                         };
@@ -246,7 +257,18 @@ impl VerificationWorker {
     }
 
     async fn process_claimed(&self, lease: crate::jobs::JobLease) -> HttpResult<()> {
-        if let Err(error) = self.process_lease(lease.clone()).await {
+        let attempt = timeout(
+            self.lease_duration - LEASE_COMPLETION_MARGIN,
+            self.process_lease(lease.clone()),
+        )
+        .await
+        .map_err(|_| {
+            AppError::ServiceUnavailable(
+                "verification attempt exceeded its lease execution budget".to_string(),
+            )
+        })
+        .and_then(|result| result);
+        if let Err(error) = attempt {
             if Self::is_stale_lease(&error) {
                 tracing::debug!(
                     job_id = %lease.job.id,
