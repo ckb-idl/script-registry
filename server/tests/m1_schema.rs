@@ -1,8 +1,11 @@
 use std::{env, fs, net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
+    Router,
     body::{Body, to_bytes},
+    extract::Json,
     http::{Request, StatusCode},
+    routing::post,
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
@@ -19,8 +22,10 @@ use script_registry_server::{
 use script_registry_server::{
     auth::{NamespacePermission, authorization::require_namespace_permission},
     config::{CkbConfig, CkbNetworkConfig},
+    rpc::CkbRpcClient,
+    verification_worker::VerificationWorker,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
 use tower::ServiceExt;
@@ -101,6 +106,9 @@ fn test_config() -> Config {
         cors_origin: "*".to_string(),
         app_version: "test".to_string(),
         jobs_redis_db: 2,
+        verification_worker_id: "test-worker".to_string(),
+        verification_lease_secs: 60,
+        verification_worker_concurrency: 1,
     }
 }
 
@@ -139,6 +147,23 @@ fn assert_database_error(error: Error, code: &str, constraint: &str) {
 fn artifact_storage_key(sha256: &[u8]) -> String {
     let hex = hex::encode(sha256);
     format!("sha256/{}/{}/{}", &hex[..2], &hex[2..4], hex)
+}
+
+async fn pending_ckb_rpc(Json(request): Json<Value>) -> Json<Value> {
+    let method = request["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "get_block_hash" if request["params"][0] == "0x0" => {
+            Value::String(format!("0x{}", "33".repeat(32)))
+        }
+        "get_block_hash" => Value::String(format!("0x{}", "11".repeat(32))),
+        "get_tip_block_number" => Value::String("0x1".into()),
+        "get_transaction" => json!({
+            "transaction": {},
+            "tx_status": { "status": "pending" }
+        }),
+        _ => Value::Null,
+    };
+    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
 }
 
 // Run within the existing suite: separate tests must not race its schema reset.
@@ -879,6 +904,63 @@ async fn m1_schema_enforces_publication_boundaries() {
         .await
         .expect("count dead-letter job");
         assert_eq!(dead_letter_count, 1);
+
+        let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock CKB RPC");
+        let rpc_address = rpc_listener.local_addr().expect("read mock RPC address");
+        let rpc_server = tokio::spawn(async move {
+            axum::serve(
+                rpc_listener,
+                Router::new().route("/", post(pending_ckb_rpc)),
+            )
+            .await
+            .expect("serve mock CKB RPC");
+        });
+        let worker_network = CkbNetworkConfig {
+            slug: "ckb_testnet".to_string(),
+            display_name: "CKB Testnet".to_string(),
+            genesis_hash: [0x33; 32],
+            rpc_urls: vec![reqwest::Url::parse(&format!("http://{rpc_address}/")).unwrap()],
+            request_timeout: Duration::from_secs(2),
+            max_concurrency: 1,
+            poll_interval: Duration::from_secs(1),
+            required_confirmations: 1,
+            reorg_recheck_depth: 1,
+            max_retry_attempts: 3,
+        };
+        let worker_rpc =
+            Arc::new(CkbRpcClient::new(&worker_network).expect("create mock RPC client"));
+        let worker_artifacts = Arc::new(ArtifactService::new(
+            auth_state.storage.clone(),
+            pool.clone(),
+            Default::default(),
+        ));
+        let worker = VerificationWorker::new(
+            pool.clone(),
+            worker_artifacts,
+            worker_rpc,
+            worker_network,
+            "integration-worker".to_string(),
+            Duration::from_secs(30),
+            1,
+        )
+        .expect("create integration worker");
+        worker
+            .run_once()
+            .await
+            .expect("process pending worker jobs");
+        let pending_jobs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_jobs WHERE state = 'queued' AND attempt_count > 0",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count pending worker jobs");
+        assert!(
+            pending_jobs > 0,
+            "pending RPC observations must be requeued"
+        );
+        rpc_server.abort();
 
         let missing_executable_release = json!({
             "version": "1.0.3",

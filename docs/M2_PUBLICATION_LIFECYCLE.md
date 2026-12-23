@@ -129,10 +129,9 @@ Job creation remains Step 4.
 ### 4. Implement the durable job lifecycle (#12)
 
 Current status: the durable job store, atomic enqueueing, lease claiming,
-attempt history, fencing, recovery, and dead-letter primitives are implemented.
-The worker processor loop is intentionally connected in Step 5, where it will
-perform the RPC verification instead of marking jobs successful without chain
-evidence.
+attempt history, fencing, recovery, and worker processor loop are implemented.
+The worker performs RPC verification and never marks a job successful without
+chain evidence.
 
 - [x] Persist jobs and attempt history in PostgreSQL, with deduplication keys,
   scheduled times, leases, bounded concurrency, and lease recovery.
@@ -145,11 +144,14 @@ evidence.
   Polling is not a failed execution. Exhaustion leaves an unavailable result,
   never a false assertion that the script is invalid.
 - [ ] Preserve failure details and add an explicitly audited dead-letter requeue endpoint.
-- [ ] Run the worker independently of request handling and implement shutdown,
-  interruption recovery, and operational visibility.
+- [x] Run the worker independently of request handling and implement graceful
+  shutdown and lease-based interruption recovery. Operational metrics and
+  deployment supervision remain follow-up work.
 
 Pass condition: scheduling/recovery/exhaustion tests exercise real persisted
-jobs and multiple worker claims, not just pure policy functions.
+jobs and multiple worker claims, not just pure policy functions. The current
+worker path and lease-recovery integration exist; broader retry-exhaustion and
+shutdown tests remain.
 
 ### 5. Implement bounded RPC access and deployment evidence (#12, #13)
 
@@ -172,10 +174,10 @@ jobs and multiple worker claims, not just pure policy functions.
   may prioritize recent observations; it must not imply old evidence stays fresh
   forever or that deep reorgs are impossible.
 
-Pass condition: the adapter and leased-job persistence path produce inspectable
-evidence for IDL and no-IDL deployments, with explicit failure behavior. A
-standalone worker loop, revalidation scheduler, and public freshness projection
-remain to be connected.
+Pass condition: the adapter, worker, and leased-job persistence path produce
+inspectable evidence for IDL and no-IDL deployments, with explicit failure
+behavior. Revalidation scheduling, historical supersession, and live testnet
+evidence remain.
 
 ### 6. Expose registration and verification separately
 
@@ -220,7 +222,7 @@ remain to be connected.
   present. Explain RPC trust and all unavailable/stale cases.
 - [ ] Link implementation PRs and passing integration evidence. Complete the
   reference-script testnet demonstration and M2 report under #16; live testnet
-  evidence and the worker loop remain outstanding.
+  evidence and the remaining retry/IDL-binding work remain outstanding.
 
 Local bundle validation and on-chain IDL binding/legacy attestation integrate with
 #14; they must not be represented as already delivered by this plan. Usage

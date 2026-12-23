@@ -15,6 +15,8 @@ that CKB testnet verification has been demonstrated.
   exact replays are idempotent and conflicting declarations are rejected.
 - Verification jobs support deduplication, leasing, expired-lease recovery,
   fencing, retry/poll/dead-letter outcomes, and atomic evidence/claim writes.
+- A separate `worker` binary now runs the claim → artifact-load → RPC-observe →
+  evidence-completion loop with graceful shutdown and bounded concurrency.
 - The bounded CKB RPC adapter validates genesis, applies request deadlines,
   limits response size/concurrency, resolves transaction/output observations,
   compares executable bytes and selectors, and records explicit pending,
@@ -84,7 +86,8 @@ none should be presented as a current successful deployment.
 
 The following are deliberately not marked complete:
 
-- an independently running worker process and shutdown/restart loop;
+- production worker deployment/observability and broader interruption/restart
+  evidence;
 - historical reorg supersession and scheduled revalidation/freshness expiry;
 - on-chain IDL-binding and legacy-attestation claims;
 - a live CKB testnet reference-script demonstration and deployed-service

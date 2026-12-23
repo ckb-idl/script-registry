@@ -4,8 +4,9 @@ The [M2 publication lifecycle plan](M2_PUBLICATION_LIFECYCLE.md) records the
 publication lifecycle. Releases require one executable artifact, while deployment
 references are optional. Deployment registration is available to namespace
 publishers and owners; verification projections are public reads of registry
-evidence and do not grant mutation authority. The independent worker loop and
-live chain observation remain M2 follow-up work.
+evidence and do not grant mutation authority. The independent worker loop is
+implemented as a separate process; live testnet observation remains follow-up
+evidence work.
 
 ## Generated API documentation
 

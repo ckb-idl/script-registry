@@ -81,6 +81,9 @@ pub struct Config {
     pub cors_origin: String,
     pub app_version: String,
     pub jobs_redis_db: u8,
+    pub verification_worker_id: String,
+    pub verification_lease_secs: u64,
+    pub verification_worker_concurrency: usize,
 }
 
 impl fmt::Debug for Config {
@@ -128,6 +131,12 @@ impl fmt::Debug for Config {
             .field("cors_origin", &self.cors_origin)
             .field("app_version", &self.app_version)
             .field("jobs_redis_db", &self.jobs_redis_db)
+            .field("verification_worker_id", &self.verification_worker_id)
+            .field("verification_lease_secs", &self.verification_lease_secs)
+            .field(
+                "verification_worker_concurrency",
+                &self.verification_worker_concurrency,
+            )
             .finish()
     }
 }
@@ -225,6 +234,26 @@ impl Config {
         }
 
         let jobs_redis_db = optional_parse("JOBS_REDIS_DB", 2_u8)?;
+        let verification_worker_id = optional("VERIFICATION_WORKER_ID")
+            .unwrap_or_else(|| format!("worker-{}", std::process::id()));
+        let verification_lease_secs = optional_parse("VERIFICATION_LEASE_SECS", 60_u64)?;
+        let verification_worker_concurrency =
+            optional_parse("VERIFICATION_WORKER_CONCURRENCY", 1_usize)?;
+        if verification_worker_id.trim().is_empty() || verification_worker_id.len() > 128 {
+            return Err(AppError::Config(
+                "VERIFICATION_WORKER_ID must contain between 1 and 128 characters".to_string(),
+            ));
+        }
+        if verification_lease_secs == 0 {
+            return Err(AppError::Config(
+                "VERIFICATION_LEASE_SECS must be greater than zero".to_string(),
+            ));
+        }
+        if verification_worker_concurrency == 0 {
+            return Err(AppError::Config(
+                "VERIFICATION_WORKER_CONCURRENCY must be greater than zero".to_string(),
+            ));
+        }
 
         let cors_origin = optional_parse("CORS_ORIGIN", "*".to_string())?;
         let app_version = env!("CARGO_PKG_VERSION").to_string();
@@ -260,6 +289,9 @@ impl Config {
             cors_origin,
             app_version,
             jobs_redis_db,
+            verification_worker_id,
+            verification_lease_secs,
+            verification_worker_concurrency,
         })
     }
 
