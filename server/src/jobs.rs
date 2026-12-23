@@ -480,9 +480,20 @@ fn claim_statuses(evidence: &DeploymentEvidence) -> [(&'static str, &'static str
     ]
 }
 
-/// Explicit operator recovery for exhausted jobs. A future admin endpoint can
-/// add authorization and audit around this primitive.
+/// Explicit operator recovery for exhausted jobs. The HTTP handler supplies
+/// namespace-owner authorization and records the audit event in its transaction.
 pub async fn requeue_dead_letter(pool: &PgPool, job_id: Uuid) -> HttpResult<()> {
+    let mut transaction = pool.begin().await.map_err(AppError::from)?;
+    requeue_dead_letter_in_transaction(&mut transaction, job_id).await?;
+    transaction.commit().await.map_err(AppError::from)
+}
+
+/// Requeue a dead-letter job inside a caller-owned transaction. The caller is
+/// responsible for authorization and audit recording before committing.
+pub async fn requeue_dead_letter_in_transaction(
+    transaction: &mut Transaction<'_, Postgres>,
+    job_id: Uuid,
+) -> HttpResult<()> {
     let updated = sqlx::query(
         r#"UPDATE verification_jobs
            SET state = 'queued', available_at = now(),
@@ -492,7 +503,7 @@ pub async fn requeue_dead_letter(pool: &PgPool, job_id: Uuid) -> HttpResult<()> 
            WHERE id = $1 AND state = 'dead_letter'::verification_job_state"#,
     )
     .bind(job_id)
-    .execute(pool)
+    .execute(&mut **transaction)
     .await
     .map_err(AppError::from)?;
     if updated.rows_affected() != 1 {

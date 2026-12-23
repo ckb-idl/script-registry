@@ -173,6 +173,7 @@ identity to select a profile.
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
 | `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release with one executable, optional IDL/other attachments, and optional deployment declarations. |
 | `POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments` | Authenticated publisher | Registers a publisher or community deployment claim for an existing release; exact replays return `200`. |
+| `POST /verification/jobs/{job_id}/requeue` | Namespace owner | Audited recovery of a dead-letter verification job; returns `204` and resets its failure budget. |
 | `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
 | `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
 
