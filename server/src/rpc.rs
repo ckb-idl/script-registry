@@ -4,7 +4,7 @@
 //! response bodies, request deadlines, and logged error text are bounded.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -55,7 +55,12 @@ pub struct CkbRpcClient {
     expected_genesis: Hash32,
     max_response_bytes: usize,
     concurrency: Arc<Semaphore>,
-    verified_endpoint: Arc<Mutex<Option<usize>>>,
+}
+
+#[derive(Clone)]
+pub struct RpcObservation {
+    client: CkbRpcClient,
+    endpoint_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,12 +162,13 @@ impl CkbRpcClient {
             expected_genesis: Hash32(config.genesis_hash),
             max_response_bytes: MAX_RPC_RESPONSE_BYTES,
             concurrency: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
-            verified_endpoint: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// A node is not trusted for verification until its block zero matches the configured network.
-    pub async fn verify_genesis(&self) -> Result<(), RpcError> {
+    /// Select one genesis-matching endpoint for a complete observation. The
+    /// returned session owns the selection; concurrent observations cannot
+    /// change one another's endpoint.
+    pub async fn select_endpoint(&self) -> Result<RpcObservation, RpcError> {
         let mut last_error = None;
         for index in 0..self.endpoints.len() {
             match self
@@ -171,8 +177,10 @@ impl CkbRpcClient {
             {
                 Ok(value) => match parse_hash_value(&value) {
                     Ok(hash) if hash == self.expected_genesis => {
-                        *self.verified_endpoint.lock().expect("endpoint mutex") = Some(index);
-                        return Ok(());
+                        return Ok(RpcObservation {
+                            client: self.clone(),
+                            endpoint_index: index,
+                        });
                     }
                     Ok(_) => {
                         last_error = Some(RpcError::GenesisMismatch {
@@ -187,55 +195,11 @@ impl CkbRpcClient {
         Err(last_error.unwrap_or(RpcError::NoEndpoint))
     }
 
-    pub fn endpoint_identifier(&self) -> String {
-        self.verified_endpoint
-            .lock()
-            .expect("endpoint mutex")
-            .and_then(|index| self.endpoints.get(index))
-            .map(endpoint_identifier)
-            .unwrap_or_else(|| "unverified".into())
-    }
-
-    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let preferred = *self.verified_endpoint.lock().expect("endpoint mutex");
-        if let Some(index) = preferred {
-            // Once genesis has selected an endpoint, keep the entire
-            // observation on that node. Falling back mid-observation would
-            // mix chain views while retaining a single provenance label.
-            return self.call_endpoint(index, method, params).await;
-        }
-        let mut indexes = Vec::with_capacity(self.endpoints.len());
-        indexes.extend(0..self.endpoints.len());
-        let mut last_error = None;
-        for index in indexes {
-            if Some(index) != preferred {
-                match self
-                    .call_endpoint(index, "get_block_hash", json!(["0x0"]))
-                    .await
-                    .and_then(|value| parse_hash_value(&value))
-                {
-                    Ok(hash) if hash == self.expected_genesis => {}
-                    Ok(_) => {
-                        last_error = Some(RpcError::GenesisMismatch {
-                            endpoint: endpoint_identifier(&self.endpoints[index]),
-                        });
-                        continue;
-                    }
-                    Err(error) => {
-                        last_error = Some(error);
-                        continue;
-                    }
-                }
-            }
-            match self.call_endpoint(index, method, params.clone()).await {
-                Ok(value) => {
-                    *self.verified_endpoint.lock().expect("endpoint mutex") = Some(index);
-                    return Ok(value);
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or(RpcError::NoEndpoint))
+    /// Verify that at least one configured endpoint serves the expected
+    /// network. Call `select_endpoint` when subsequent calls need to share the
+    /// selected endpoint as one observation.
+    pub async fn verify_genesis(&self) -> Result<(), RpcError> {
+        self.select_endpoint().await.map(|_| ())
     }
 
     async fn call_endpoint(
@@ -294,6 +258,18 @@ impl CkbRpcClient {
                 message: "response omitted both result and error".into(),
             }),
         }
+    }
+}
+
+impl RpcObservation {
+    fn endpoint_identifier(&self) -> String {
+        endpoint_identifier(&self.client.endpoints[self.endpoint_index])
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.client
+            .call_endpoint(self.endpoint_index, method, params)
+            .await
     }
 
     pub async fn tip(&self) -> Result<ChainTip, RpcError> {
@@ -424,16 +400,16 @@ pub async fn observe_deployment(
     now_unix_secs: u64,
     worker_version: &str,
 ) -> Result<DeploymentEvidence, RpcError> {
-    client.verify_genesis().await?;
+    let rpc = client.select_endpoint().await?;
     if target.network_genesis_hash != client.expected_genesis {
         return Err(RpcError::GenesisMismatch {
             endpoint: target.network.clone(),
         });
     }
     let policy = crate::verification::ConfirmationPolicy::new(required_confirmations)?;
-    let tip = client.tip().await?;
+    let tip = rpc.tip().await?;
     let mut evidence = base_evidence(
-        client,
+        &rpc,
         target,
         policy.required(),
         now_unix_secs,
@@ -443,7 +419,7 @@ pub async fn observe_deployment(
             number: tip.number,
         }),
     );
-    let tx = client.transaction(target.transaction_hash).await?;
+    let tx = rpc.transaction(target.transaction_hash).await?;
     let Some(tx) = tx else {
         return finish_pending(
             evidence,
@@ -486,7 +462,7 @@ pub async fn observe_deployment(
         ));
         return validate(evidence);
     };
-    if client.block_hash(block_number).await? != block_hash {
+    if rpc.block_hash(block_number).await? != block_hash {
         evidence.state = ObservationState::Reorged;
         evidence.confirmation_count = policy.assess(Some(block_number), tip.number)?.count;
         evidence.failure = Some(failure(
@@ -506,7 +482,7 @@ pub async fn observe_deployment(
     let assessment = policy.assess(Some(block_number), tip.number)?;
     evidence.confirmation_count = assessment.count;
     evidence.state = assessment.state;
-    let cell = client
+    let cell = rpc
         .live_cell(target.transaction_hash, target.output_index)
         .await?;
     evidence.cell_status = Some(cell.status);
@@ -565,7 +541,7 @@ fn finish_pending(
     validate(evidence)
 }
 fn base_evidence(
-    client: &CkbRpcClient,
+    rpc: &RpcObservation,
     target: &DeploymentTarget,
     required: std::num::NonZeroU64,
     now: u64,
@@ -590,7 +566,7 @@ fn base_evidence(
         spent_by_transaction_hash: None,
         observed_at_unix_secs: now,
         checked_at_unix_secs: now,
-        rpc_endpoint_identifier: client.endpoint_identifier(),
+        rpc_endpoint_identifier: rpc.endpoint_identifier(),
         worker_version: worker_version.into(),
         failure: None,
     }
@@ -778,7 +754,8 @@ mod tests {
         assert_eq!(evidence.state, ObservationState::Confirmed);
         assert_eq!(evidence.cell_status, Some(CellStatus::Live));
         assert_eq!(evidence.confirmation_count, 1);
-        assert_eq!(client.endpoint_identifier(), "127.0.0.1");
+        let selected = client.select_endpoint().await.unwrap();
+        assert_eq!(selected.endpoint_identifier(), "127.0.0.1");
         server.abort();
     }
 

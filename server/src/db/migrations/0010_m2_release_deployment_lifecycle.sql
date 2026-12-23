@@ -33,6 +33,10 @@ DECLARE
 BEGIN
     IF TG_TABLE_NAME = 'releases' THEN
         target_release := NEW.id;
+        IF TG_OP = 'INSERT' AND NEW.legacy_without_executable THEN
+            RAISE EXCEPTION 'new releases cannot set legacy_without_executable'
+                USING ERRCODE = '23514';
+        END IF;
     ELSE
         target_release := COALESCE(NEW.release_id, OLD.release_id);
     END IF;

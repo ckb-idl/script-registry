@@ -106,6 +106,17 @@ pub async fn claim_next(
     worker_id: &str,
     lease_duration: Duration,
 ) -> HttpResult<Option<JobLease>> {
+    claim_next_for_network(pool, worker_id, lease_duration, None).await
+}
+
+/// Claim work only for a configured network when a worker is network-scoped.
+/// The legacy unscoped wrapper remains useful for administrative/test callers.
+pub async fn claim_next_for_network(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_duration: Duration,
+    network_slug: Option<&str>,
+) -> HttpResult<Option<JobLease>> {
     if worker_id.trim().is_empty() || worker_id.len() > 128 || lease_duration.is_zero() {
         return Err(AppError::Config(
             "verification worker identity and lease duration are invalid".to_string(),
@@ -122,8 +133,17 @@ pub async fn claim_next(
     let job: Option<VerificationJob> = sqlx::query_as(
         r#"WITH candidate AS (
              SELECT id FROM verification_jobs
-             WHERE (state IN ('queued', 'retry_wait') AND available_at <= now())
-                OR (state = 'running' AND lease_expires_at <= now())
+             WHERE (
+                 (state IN ('queued', 'retry_wait') AND available_at <= now())
+                 OR (state = 'running' AND lease_expires_at <= now())
+             )
+             AND ($3::text IS NULL OR EXISTS (
+                 SELECT 1
+                 FROM deployment_references
+                 INNER JOIN networks ON networks.id = deployment_references.network_id
+                 WHERE deployment_references.id = verification_jobs.deployment_reference_id
+                   AND networks.slug = $3
+             ))
              ORDER BY available_at, id
              FOR UPDATE SKIP LOCKED LIMIT 1
          )
@@ -140,6 +160,7 @@ pub async fn claim_next(
     )
     .bind(worker_id)
     .bind(seconds)
+    .bind(network_slug)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(AppError::from)?;

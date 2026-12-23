@@ -980,6 +980,16 @@ async fn m1_schema_enforces_publication_boundaries() {
         .await
         .expect("count requeue audit event");
         assert_eq!(audit_count, 1);
+        // Keep this retry fixture out of the later worker pass. claim_next
+        // orders by availability, so an immediately requeued job would update
+        // the earlier public verification claims with the mock pending result.
+        sqlx::query(
+            "UPDATE verification_jobs SET available_at = now() + interval '1 hour' WHERE id = $1",
+        )
+        .bind(exhausted_lease.job.id)
+        .execute(&pool)
+        .await
+        .expect("isolate requeued job from worker pass");
 
         let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
