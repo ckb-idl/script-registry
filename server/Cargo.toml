@@ -18,9 +18,8 @@ swagger-ui = ["dep:utoipa-swagger-ui"]
 
 [dependencies]
 vellum-sdk = { version = "0.1.0", optional = true }
-ckb-sdk = { version = "5.1", default-features = false, features = ["rustls-tls"], optional = true }
+ckb-sdk = { version = "5.1.0", default-features = false, features = ["rustls-tls"], optional = true }
 ckb-hash = { version = "1.1", optional = true }
-ckb-jsonrpc-types = { version = "1.1", optional = true }
 secp256k1 = { version = "0.30", optional = true }
 zeroize = { version = "1", optional = true }
 anyhow = "1"
@@ -46,8 +45,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 ckb-idl-cli = "0.1.0"
-ckb-sdk = "5.1.0"
-ckb-jsonrpc-types = "1.0.0"
+ckb-jsonrpc-types = { version = "1.0.0", optional = true}
 ckb-types = "1.1.4"
 sha2 = "0.11"
 utoipa             = { version = "5", features = ["axum_extras", "uuid"] }
