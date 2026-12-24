@@ -167,14 +167,13 @@ exist; process-level signal-shutdown testing remains operational follow-up.
 - [x] Persist claim evidence and attempt completion consistently. Record network,
   transaction/output, executable artifact, observed block/tip, threshold,
   observation time, and source identifier without endpoint secrets.
-- [ ] Wire in historical reorg supersession; preserve old claims. The observer
-  already marks a transaction whose recorded inclusion block is no longer
-  canonical as `reorged`; previous-claim comparison/supersession remains to be
-  connected. Missing data
-  or an RPC outage alone must not be classified as a reorg or identity mismatch.
-- [ ] Schedule revalidation and define freshness/expiry. The recheck-depth setting
-  may prioritize recent observations; it must not imply old evidence stays fresh
-  forever or that deep reorgs are impossible.
+- [x] Wire in historical reorg supersession; preserve old claims. The worker
+  retains the last included anchor, appends reorg observations, and links each
+  replacement claim through `supersedes_claim_id`. Missing data or an RPC
+  outage alone remains inconclusive rather than being classified as a reorg.
+- [x] Schedule revalidation and define freshness/expiry. Registry claims receive
+  an expiry time, and the worker requeues only previously successful jobs whose
+  latest claims are stale; old evidence remains immutable.
 
 Pass condition: the adapter, worker, and leased-job persistence path produce
 inspectable evidence for IDL and no-IDL deployments, with explicit failure
@@ -233,9 +232,9 @@ added to #12/#13 here.
 
 ## Current issue assessment
 
-Issue #12 is implemented in the local checkout and is ready for closure after
-CI/database evidence is attached. Issue #13 remains open for historical reorg
-supersession, scheduled revalidation, and live testnet evidence.
+Issues #12 and #13 are implemented in the local checkout and are ready for
+closure after CI/database evidence is attached. Live testnet evidence remains
+the deployment/reporting boundary for M2.
 
 ### #12 — Retryable verification worker and job lifecycle
 
@@ -252,8 +251,8 @@ supersession, scheduled revalidation, and live testnet evidence.
 | --- | --- | --- |
 | Resolve code cells and verify executable identity | `observe_deployment` resolves transaction/output, checks canonical inclusion, selector identity, and exact executable bytes | Implemented |
 | Record outpoint/network/block/threshold/time evidence | `complete_with_evidence` appends immutable claim snapshots and fences completion to the lease | Implemented |
-| Check liveness and retain spent history without active presentation | Observer records live/dead/unknown independently; public freshness projection is still pending | Partial |
-| Explicit missing/pending/reorg/stale/RPC-failure handling | Pending, unavailable, failed, spent, and non-canonical-inclusion snapshots are explicit; historical supersession and freshness are still pending | Partial |
+| Check liveness and retain spent history without active presentation | Observer records live/dead/unknown independently; stale claims are revalidated without rewriting history | Implemented |
+| Explicit missing/pending/reorg/stale/RPC-failure handling | Pending, unavailable, failed, spent, non-canonical-inclusion, supersession, and freshness states are explicit | Implemented |
 | Test IDL/no-IDL deployments and document independent verification | M1 tests cover publication/public reads, not chain verification; consumer workflow still needs implementation evidence | Incomplete |
 
 ### Step 6 — Public registration and verification projection

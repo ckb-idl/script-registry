@@ -401,7 +401,28 @@ pub async fn observe_deployment(
     worker_version: &str,
 ) -> Result<DeploymentEvidence, RpcError> {
     let rpc = client.select_endpoint().await?;
-    if target.network_genesis_hash != client.expected_genesis {
+    observe_deployment_on(
+        &rpc,
+        target,
+        executable,
+        required_confirmations,
+        now_unix_secs,
+        worker_version,
+    )
+    .await
+}
+
+/// Observe using an already selected endpoint session. Reorg follow-up lookups
+/// must use this same session rather than selecting another endpoint midway.
+pub async fn observe_deployment_on(
+    rpc: &RpcObservation,
+    target: &DeploymentTarget,
+    executable: &[u8],
+    required_confirmations: u64,
+    now_unix_secs: u64,
+    worker_version: &str,
+) -> Result<DeploymentEvidence, RpcError> {
+    if target.network_genesis_hash != rpc.client.expected_genesis {
         return Err(RpcError::GenesisMismatch {
             endpoint: target.network.clone(),
         });
@@ -409,7 +430,7 @@ pub async fn observe_deployment(
     let policy = crate::verification::ConfirmationPolicy::new(required_confirmations)?;
     let tip = rpc.tip().await?;
     let mut evidence = base_evidence(
-        &rpc,
+        rpc,
         target,
         policy.required(),
         now_unix_secs,

@@ -202,6 +202,50 @@ pub async fn claim_next_for_network(
     }))
 }
 
+/// Requeue successful jobs whose latest registry evidence has expired. The
+/// claims remain immutable; the next worker pass appends a fresh observation.
+pub async fn schedule_stale_revalidations(pool: &PgPool, network_slug: &str) -> HttpResult<u64> {
+    let updated = sqlx::query(
+        r#"WITH latest_claims AS (
+             SELECT DISTINCT ON (claims.deployment_reference_id, claims.claim_type)
+                    claims.deployment_reference_id, claims.expires_at, claims.recorded_at
+             FROM verification_claims AS claims
+             INNER JOIN deployment_references AS deployments
+                 ON deployments.id = claims.deployment_reference_id
+             INNER JOIN networks
+                 ON networks.id = deployments.network_id
+             WHERE claims.issuer = 'registry'::verification_claim_issuer
+               AND claims.deployment_reference_id IS NOT NULL
+               AND networks.slug = $1
+             ORDER BY claims.deployment_reference_id, claims.claim_type,
+                      claims.recorded_at DESC, claims.id DESC
+         ), stale_deployments AS (
+             SELECT deployment_reference_id
+             FROM latest_claims
+             GROUP BY deployment_reference_id
+             HAVING bool_or(
+                 COALESCE(expires_at <= now(), recorded_at <= now() - interval '1 hour')
+             )
+         )
+         UPDATE verification_jobs AS jobs
+         SET state = 'queued'::verification_job_state,
+             available_at = now(),
+             failed_attempts = 0,
+             last_error_code = NULL,
+             last_error_message = NULL,
+             completed_at = NULL,
+             updated_at = now()
+         FROM stale_deployments
+         WHERE jobs.deployment_reference_id = stale_deployments.deployment_reference_id
+           AND jobs.state = 'succeeded'::verification_job_state"#,
+    )
+    .bind(network_slug)
+    .execute(pool)
+    .await
+    .map_err(AppError::from)?;
+    Ok(updated.rows_affected())
+}
+
 /// Complete an attempt only when its lease token still owns the job. This is
 /// the fencing check that prevents an expired worker from publishing stale data.
 pub async fn complete(pool: &PgPool, lease: &JobLease, outcome: JobOutcome) -> HttpResult<()> {
@@ -291,6 +335,18 @@ pub async fn complete_with_evidence(
     evidence: &DeploymentEvidence,
     outcome: JobOutcome,
 ) -> HttpResult<()> {
+    complete_with_evidence_and_supersession(pool, lease, evidence, outcome, &[]).await
+}
+
+/// Persist evidence and optionally link each newly inserted claim to the
+/// previous claim of the same type. Historical claims are never updated.
+pub async fn complete_with_evidence_and_supersession(
+    pool: &PgPool,
+    lease: &JobLease,
+    evidence: &DeploymentEvidence,
+    outcome: JobOutcome,
+    superseded_claims: &[(String, Uuid)],
+) -> HttpResult<()> {
     let evidence_json = serde_json::to_value(evidence)
         .map_err(|error| AppError::InternalServerError(error.to_string()))?;
     let mut transaction = pool.begin().await.map_err(AppError::from)?;
@@ -351,10 +407,15 @@ pub async fn complete_with_evidence(
     };
 
     for (claim_type, status) in claim_statuses(evidence) {
-        sqlx::query(
+        let supersedes_claim_id = superseded_claims
+            .iter()
+            .find(|(previous_type, _)| previous_type == claim_type)
+            .map(|(_, claim_id)| *claim_id);
+        let inserted_claim_id: Uuid = sqlx::query_scalar(
             "INSERT INTO verification_claims \
-             (release_id, deployment_reference_id, claim_type, status, issuer, evidence, observed_at) \
-             VALUES ($1, $2, $3::verification_claim_type, $4::verification_claim_status, 'registry', $5, to_timestamp($6::double precision))",
+             (release_id, deployment_reference_id, claim_type, status, issuer, evidence, observed_at, expires_at, supersedes_claim_id) \
+             VALUES ($1, $2, $3::verification_claim_type, $4::verification_claim_status, 'registry', $5, to_timestamp($6::double precision), to_timestamp($6::double precision) + ($7 * interval '1 second'), $8) \
+             RETURNING id",
         )
         .bind(release_id)
         .bind(deployment_id)
@@ -362,9 +423,25 @@ pub async fn complete_with_evidence(
         .bind(status)
         .bind(&evidence_json)
         .bind(i64::try_from(evidence.observed_at_unix_secs).unwrap_or(i64::MAX))
-        .execute(&mut *transaction)
+        .bind(i64::try_from(crate::read::VERIFICATION_FRESHNESS_SECS).unwrap_or(i64::MAX))
+        .bind(supersedes_claim_id)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(AppError::from)?;
+        if let Some(previous_claim_id) = supersedes_claim_id {
+            sqlx::query(
+                "INSERT INTO audit_events (action, subject_type, subject_ref, metadata) \
+                 VALUES ('verification_claim_superseded', 'verification_claim', $1, $2)",
+            )
+            .bind(inserted_claim_id.to_string())
+            .bind(serde_json::json!({
+                "supersedes_claim_id": previous_claim_id,
+                "reason": "reorg",
+            }))
+            .execute(&mut *transaction)
+            .await
+            .map_err(AppError::from)?;
+        }
     }
     sqlx::query(
         "INSERT INTO audit_events (action, subject_type, subject_ref, metadata) \

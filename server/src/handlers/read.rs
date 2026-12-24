@@ -12,7 +12,8 @@ use crate::{
     error::{AppError, HttpResult},
     read::{
         Cursor, DeploymentRegistrationState, DeploymentVerificationResponse, PageMetadata,
-        PageQuery, PageRequest, VerificationFreshness, VerificationState, m1_pending_verification,
+        PageQuery, PageRequest, VERIFICATION_FRESHNESS_SECS, VerificationFreshness,
+        VerificationState, m1_pending_verification,
     },
     state::AppState,
 };
@@ -388,8 +389,6 @@ struct DeploymentRow {
     hash_type: String,
     code_hash: Vec<u8>,
 }
-
-const VERIFICATION_FRESHNESS_SECS: u64 = 60 * 60;
 
 #[derive(Debug, FromRow)]
 struct VerificationClaimRow {
