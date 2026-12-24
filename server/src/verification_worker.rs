@@ -1,8 +1,9 @@
 //! Worker-side database loading and verification orchestration helpers.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::Utc;
+use serde_json::Value;
 use sqlx::{FromRow, PgPool};
 use tokio::{
     sync::watch,
@@ -17,12 +18,14 @@ use crate::{
     error::{AppError, HttpResult},
     jobs::{
         JobOutcome, claim_next_for_network, complete, complete_with_evidence,
-        outcome_for_evidence as base_outcome_for_evidence,
+        complete_with_evidence_and_supersession, outcome_for_evidence as base_outcome_for_evidence,
+        schedule_stale_revalidations,
     },
     rpc::{CkbRpcClient, DeploymentTarget, RpcError, observe_deployment},
     telemetry::shutdown_signal,
+    verification::reorg::{CanonicalLookup, ReorgError},
     verification::retry::{AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy},
-    verification::{EvidenceError, Hash32, HashType},
+    verification::{BlockObservation, DeploymentEvidence, EvidenceError, Hash32, HashType},
 };
 
 const LEASE_COMPLETION_MARGIN: Duration = Duration::from_secs(5);
@@ -36,6 +39,19 @@ struct VerificationWorkRow {
     hash_type: String,
     declared_code_hash: Vec<u8>,
     executable_artifact_sha256: Vec<u8>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct PreviousClaimRow {
+    id: Uuid,
+    claim_type: String,
+    evidence: Value,
+}
+
+#[derive(Debug, Clone)]
+struct PreviousVerification {
+    evidence: DeploymentEvidence,
+    claims: Vec<(String, Uuid)>,
 }
 
 /// Load one queued deployment's immutable declaration and executable identity.
@@ -89,6 +105,51 @@ pub async fn load_verification_work(
             row.executable_artifact_sha256,
         )?,
     })
+}
+
+async fn load_previous_verification(
+    pool: &PgPool,
+    deployment_reference_id: Uuid,
+) -> HttpResult<Option<PreviousVerification>> {
+    let rows = sqlx::query_as::<_, PreviousClaimRow>(
+        "SELECT id, claim_type::text AS claim_type, evidence
+         FROM verification_claims
+         WHERE deployment_reference_id = $1
+           AND issuer = 'registry'::verification_claim_issuer
+         ORDER BY claim_type, recorded_at DESC, id DESC",
+    )
+    .bind(deployment_reference_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+
+    let mut latest_claims = HashMap::new();
+    let mut anchor = None;
+    for row in rows {
+        let is_latest = !latest_claims.contains_key(&row.claim_type);
+        if row.claim_type == "deployment_inclusion" && anchor.is_none() {
+            let evidence: DeploymentEvidence = serde_json::from_value(row.evidence.clone())
+                .map_err(|error| {
+                    AppError::ServiceUnavailable(format!(
+                        "stored verification evidence is invalid: {error}"
+                    ))
+                })?;
+            if evidence.observed_block.is_some() {
+                anchor = Some(evidence);
+            }
+        }
+        if is_latest {
+            latest_claims.insert(row.claim_type, row.id);
+        }
+    }
+
+    let Some(evidence) = anchor else {
+        return Ok(None);
+    };
+    Ok(Some(PreviousVerification {
+        evidence,
+        claims: latest_claims.into_iter().collect(),
+    }))
 }
 
 fn fixed_hash(field: &str, bytes: Vec<u8>) -> Result<Hash32, AppError> {
@@ -210,6 +271,7 @@ impl VerificationWorker {
     /// are allowed to finish, so their leases and evidence complete normally;
     /// an interrupted process remains recoverable through lease expiry.
     async fn drain_available_jobs(&self, shutdown: &mut watch::Receiver<bool>) -> HttpResult<bool> {
+        schedule_stale_revalidations(&self.pool, &self.network.slug).await?;
         let mut tasks = JoinSet::new();
         let mut stop_claiming = *shutdown.borrow();
         loop {
@@ -300,6 +362,8 @@ impl VerificationWorker {
 
     async fn process_lease(&self, lease: crate::jobs::JobLease) -> HttpResult<()> {
         let work = load_verification_work(&self.pool, lease.job.deployment_reference_id).await?;
+        let previous =
+            load_previous_verification(&self.pool, lease.job.deployment_reference_id).await?;
 
         let executable = self
             .artifacts
@@ -330,13 +394,26 @@ impl VerificationWorker {
         .await
         {
             Ok(evidence) => {
+                let (evidence, superseded_claims) =
+                    self.apply_reorg_transition(previous, evidence).await?;
                 let next_check = Utc::now()
                     + chrono::Duration::from_std(self.network.poll_interval)
                         .expect("poll interval fits chrono");
 
                 let outcome = self.outcome_for_evidence(&lease, &evidence, next_check);
 
-                complete_with_evidence(&self.pool, &lease, &evidence, outcome).await
+                if superseded_claims.is_empty() {
+                    complete_with_evidence(&self.pool, &lease, &evidence, outcome).await
+                } else {
+                    complete_with_evidence_and_supersession(
+                        &self.pool,
+                        &lease,
+                        &evidence,
+                        outcome,
+                        &superseded_claims,
+                    )
+                    .await
+                }
             }
 
             Err(error) => {
@@ -344,6 +421,42 @@ impl VerificationWorker {
                 complete(&self.pool, &lease, outcome).await
             }
         }
+    }
+
+    async fn apply_reorg_transition(
+        &self,
+        previous: Option<PreviousVerification>,
+        current: DeploymentEvidence,
+    ) -> HttpResult<(DeploymentEvidence, Vec<(String, Uuid)>)> {
+        let Some(previous) = previous else {
+            return Ok((current, Vec::new()));
+        };
+        let canonical = match previous.evidence.observed_block.clone() {
+            None => CanonicalLookup::Missing,
+            Some(block) => match self.rpc.select_endpoint().await {
+                Ok(rpc) => match rpc.block_hash(block.number).await {
+                    Ok(hash) => CanonicalLookup::Found(BlockObservation {
+                        number: block.number,
+                        hash,
+                    }),
+                    Err(_) => CanonicalLookup::Unavailable,
+                },
+                Err(_) => CanonicalLookup::Unavailable,
+            },
+        };
+        let transition =
+            crate::verification::reorg::transition(&previous.evidence, &current, &canonical)
+                .map_err(|error: ReorgError| {
+                    AppError::ServiceUnavailable(format!(
+                        "reorg transition could not be assessed: {error}"
+                    ))
+                })?;
+        let superseded_claims = if transition.supersede_previous {
+            previous.claims
+        } else {
+            Vec::new()
+        };
+        Ok((transition.observation, superseded_claims))
     }
 
     fn outcome_for_evidence(

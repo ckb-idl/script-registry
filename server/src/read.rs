@@ -9,6 +9,7 @@ use crate::error::{AppError, HttpResult};
 
 pub const DEFAULT_PAGE_LIMIT: u16 = 20;
 pub const MAX_PAGE_LIMIT: u16 = 100;
+pub const VERIFICATION_FRESHNESS_SECS: u64 = 60 * 60;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct PageQuery {

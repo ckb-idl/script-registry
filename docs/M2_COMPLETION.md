@@ -89,7 +89,6 @@ The following are deliberately not marked complete:
 
 - production worker deployment/observability and broader interruption/restart
   evidence;
-- historical reorg supersession and scheduled revalidation/freshness expiry;
 - on-chain IDL-binding and legacy-attestation claims;
 - a live CKB testnet reference-script demonstration and deployed-service
   evidence.

@@ -9,7 +9,14 @@ use axum::{
 };
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
-use script_registry_server::jobs::{JobOutcome, claim_next, complete};
+use script_registry_server::jobs::{
+    JobOutcome, claim_next, complete, complete_with_evidence_and_supersession,
+    schedule_stale_revalidations,
+};
+use script_registry_server::verification::{
+    BlockObservation, CellStatus, DeploymentEvidence, Hash32, HashType, ObservationState,
+    VerificationFailure,
+};
 use script_registry_server::{
     artifacts::{
         ArtifactError, ArtifactInput, ArtifactKind, ArtifactLimits, ArtifactService,
@@ -28,6 +35,7 @@ use script_registry_server::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Error, PgPool};
+use std::num::NonZeroU64;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -1046,6 +1054,33 @@ async fn m1_schema_enforces_publication_boundaries() {
             pending_jobs > 0,
             "pending RPC observations must be requeued"
         );
+
+        sqlx::query(
+            "UPDATE verification_claims SET expires_at = now() - interval '1 second' WHERE deployment_reference_id = $1",
+        )
+        .bind(initial_deployment_id)
+        .execute(&pool)
+        .await
+        .expect("expire initial verification evidence");
+        sqlx::query(
+            "UPDATE verification_jobs SET state = 'succeeded', completed_at = now(), worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE deployment_reference_id = $1",
+        )
+        .bind(initial_deployment_id)
+        .execute(&pool)
+        .await
+        .expect("mark initial verification job successful");
+        let revalidation_count = schedule_stale_revalidations(&pool, "ckb_testnet")
+            .await
+            .expect("schedule stale verification");
+        assert_eq!(revalidation_count, 1);
+        let revalidated_state: String = sqlx::query_scalar(
+            "SELECT state::text FROM verification_jobs WHERE deployment_reference_id = $1",
+        )
+        .bind(initial_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read revalidated job state");
+        assert_eq!(revalidated_state, "queued");
         rpc_server.abort();
 
         let missing_executable_release = json!({
@@ -1105,6 +1140,77 @@ async fn m1_schema_enforces_publication_boundaries() {
             public_release["deployments"][0]["verification"]["freshness"],
             "fresh"
         );
+
+        let previous_claims: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT claim_type::text, id FROM verification_claims WHERE deployment_reference_id = $1 AND issuer = 'registry' ORDER BY claim_type",
+        )
+        .bind(initial_deployment_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read claims for reorg supersession");
+        sqlx::query(
+            "UPDATE verification_jobs SET available_at = now() + interval '1 hour' WHERE deployment_reference_id <> $1 AND state IN ('queued', 'retry_wait')",
+        )
+        .bind(initial_deployment_id)
+        .execute(&pool)
+        .await
+        .expect("isolate reorg revalidation job");
+        let reorg_lease = claim_next(&pool, "reorg-test-worker", Duration::from_secs(30))
+            .await
+            .expect("claim stale revalidation job")
+            .expect("stale revalidation job is queued");
+        let reorg_evidence = DeploymentEvidence {
+            schema_version: 1,
+            network: "ckb_testnet".into(),
+            network_genesis_hash: Hash32([0; 32]),
+            transaction_hash: Hash32([0x11; 32]),
+            output_index: 0,
+            executable_artifact_sha256: Hash32([0x22; 32]),
+            state: ObservationState::Reorged,
+            observed_block: Some(BlockObservation {
+                hash: Hash32([0x33; 32]),
+                number: 100,
+            }),
+            observed_tip: Some(BlockObservation {
+                hash: Hash32([0x44; 32]),
+                number: 110,
+            }),
+            confirmation_count: 11,
+            required_confirmations: NonZeroU64::new(1).unwrap(),
+            observed_code_hash: Some(Hash32([0x55; 32])),
+            observed_hash_type: Some(HashType::Data),
+            cell_status: Some(CellStatus::Live),
+            spent_by_transaction_hash: None,
+            observed_at_unix_secs: 2,
+            checked_at_unix_secs: 3,
+            rpc_endpoint_identifier: "testnet-test".into(),
+            worker_version: "test".into(),
+            failure: Some(VerificationFailure {
+                code: "noncanonical_inclusion".into(),
+                message: "the previous inclusion block was replaced".into(),
+            }),
+        };
+        complete_with_evidence_and_supersession(
+            &pool,
+            &reorg_lease,
+            &reorg_evidence,
+            JobOutcome::Retry {
+                available_at: chrono::Utc::now(),
+                code: "reorg_recheck".into(),
+                message: "recheck after reorganization".into(),
+            },
+            &previous_claims,
+        )
+        .await
+        .expect("persist reorg supersession");
+        let superseded_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM verification_claims WHERE deployment_reference_id = $1 AND supersedes_claim_id IS NOT NULL",
+        )
+        .bind(initial_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count superseded claims");
+        assert_eq!(superseded_count, 3);
 
         let public_artifact = build_app(auth_state.clone())
             .expect("build app")
