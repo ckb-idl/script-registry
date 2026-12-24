@@ -869,6 +869,8 @@ async fn m1_schema_enforces_publication_boundaries() {
             community_body["registered_by_publisher_id"],
             github_account.publisher_id.to_string()
         );
+        let community_deployment_id = Uuid::parse_str(community_body["id"].as_str().unwrap())
+            .expect("parse community deployment id");
         let queued_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM verification_jobs")
             .fetch_one(&pool)
             .await
@@ -1055,17 +1057,34 @@ async fn m1_schema_enforces_publication_boundaries() {
             "pending RPC observations must be requeued"
         );
 
-        sqlx::query(
-            "UPDATE verification_claims SET expires_at = now() - interval '1 second' WHERE deployment_reference_id = $1",
-        )
-        .bind(initial_deployment_id)
-        .execute(&pool)
-        .await
-        .expect("expire initial verification evidence");
+        let community_release_id: Uuid =
+            sqlx::query_scalar("SELECT release_id FROM deployment_references WHERE id = $1")
+                .bind(community_deployment_id)
+                .fetch_one(&pool)
+                .await
+                .expect("find community release for freshness fixture");
+        for claim_type in [
+            "deployment_inclusion",
+            "deployment_identity",
+            "deployment_liveness",
+        ] {
+            sqlx::query(
+                "INSERT INTO verification_claims \
+                 (release_id, deployment_reference_id, claim_type, status, issuer, evidence, observed_at, expires_at) \
+                 VALUES ($1, $2, $3::verification_claim_type, 'verified', 'registry', $4, now() - interval '2 hours', now() - interval '1 second')",
+            )
+            .bind(community_release_id)
+            .bind(community_deployment_id)
+            .bind(claim_type)
+            .bind(json!({"checked_at_unix_secs": 1}))
+            .execute(&pool)
+            .await
+            .expect("seed expired verification evidence");
+        }
         sqlx::query(
             "UPDATE verification_jobs SET state = 'succeeded', completed_at = now(), worker_id = NULL, lease_token = NULL, lease_expires_at = NULL WHERE deployment_reference_id = $1",
         )
-        .bind(initial_deployment_id)
+        .bind(community_deployment_id)
         .execute(&pool)
         .await
         .expect("mark initial verification job successful");
@@ -1076,7 +1095,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         let revalidated_state: String = sqlx::query_scalar(
             "SELECT state::text FROM verification_jobs WHERE deployment_reference_id = $1",
         )
-        .bind(initial_deployment_id)
+        .bind(community_deployment_id)
         .fetch_one(&pool)
         .await
         .expect("read revalidated job state");
@@ -1144,14 +1163,14 @@ async fn m1_schema_enforces_publication_boundaries() {
         let previous_claims: Vec<(String, Uuid)> = sqlx::query_as(
             "SELECT claim_type::text, id FROM verification_claims WHERE deployment_reference_id = $1 AND issuer = 'registry' ORDER BY claim_type",
         )
-        .bind(initial_deployment_id)
+        .bind(community_deployment_id)
         .fetch_all(&pool)
         .await
         .expect("read claims for reorg supersession");
         sqlx::query(
             "UPDATE verification_jobs SET available_at = now() + interval '1 hour' WHERE deployment_reference_id <> $1 AND state IN ('queued', 'retry_wait')",
         )
-        .bind(initial_deployment_id)
+        .bind(community_deployment_id)
         .execute(&pool)
         .await
         .expect("isolate reorg revalidation job");
@@ -1206,7 +1225,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         let superseded_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM verification_claims WHERE deployment_reference_id = $1 AND supersedes_claim_id IS NOT NULL",
         )
-        .bind(initial_deployment_id)
+        .bind(community_deployment_id)
         .fetch_one(&pool)
         .await
         .expect("count superseded claims");

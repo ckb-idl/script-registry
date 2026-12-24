@@ -96,6 +96,22 @@ pub fn detect(
     if (tip.number == canonical.number) != (tip.hash == canonical.hash) {
         return Err(ReorgError::InconsistentView);
     }
+    // The RPC observer has already established that the transaction's
+    // reported inclusion block is noncanonical. In that specific case, the
+    // same-height/different-hash pair is the supported reorg signal rather
+    // than a contradictory view.
+    if canonical.hash != old.hash
+        && current
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.code == "noncanonical_inclusion")
+        && current.observed_block.as_ref() == Some(old)
+    {
+        return Ok(ReorgDetection::Reorged {
+            previous_block: old.clone(),
+            replacement_block: canonical.clone(),
+        });
+    }
     if let Some(new) = &current.observed_block {
         if (new.number == canonical.number) != (new.hash == canonical.hash) {
             return Err(ReorgError::InconsistentView);
@@ -212,6 +228,19 @@ mod tests {
                 current.confirmation_count
             );
         }
+    }
+
+    #[test]
+    fn observer_noncanonical_inclusion_is_reconciled_as_a_reorg() {
+        let (previous, mut current) = observations();
+        current.failure = Some(crate::verification::VerificationFailure {
+            code: "noncanonical_inclusion".into(),
+            message: "reported inclusion block is no longer canonical".into(),
+        });
+        let result = transition(&previous, &current, &CanonicalLookup::Found(block(100, 5)))
+            .expect("observer-proven noncanonical inclusion is a reorg");
+        assert!(matches!(result.detection, ReorgDetection::Reorged { .. }));
+        assert!(result.supersede_previous);
     }
 
     #[test]

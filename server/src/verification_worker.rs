@@ -1,6 +1,6 @@
 //! Worker-side database loading and verification orchestration helpers.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use serde_json::Value;
@@ -21,7 +21,7 @@ use crate::{
         complete_with_evidence_and_supersession, outcome_for_evidence as base_outcome_for_evidence,
         schedule_stale_revalidations,
     },
-    rpc::{CkbRpcClient, DeploymentTarget, RpcError, observe_deployment},
+    rpc::{CkbRpcClient, DeploymentTarget, RpcError, RpcObservation, observe_deployment_on},
     telemetry::shutdown_signal,
     verification::reorg::{CanonicalLookup, ReorgError},
     verification::retry::{AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy},
@@ -123,32 +123,39 @@ async fn load_previous_verification(
     .await
     .map_err(AppError::from)?;
 
-    let mut latest_claims = HashMap::new();
-    let mut anchor = None;
-    for row in rows {
-        let is_latest = !latest_claims.contains_key(&row.claim_type);
-        if row.claim_type == "deployment_inclusion" && anchor.is_none() {
+    let parsed: Vec<(PreviousClaimRow, DeploymentEvidence)> = rows
+        .into_iter()
+        .map(|row| {
             let evidence: DeploymentEvidence = serde_json::from_value(row.evidence.clone())
                 .map_err(|error| {
                     AppError::ServiceUnavailable(format!(
                         "stored verification evidence is invalid: {error}"
                     ))
                 })?;
-            if evidence.observed_block.is_some() {
-                anchor = Some(evidence);
-            }
-        }
-        if is_latest {
-            latest_claims.insert(row.claim_type, row.id);
-        }
-    }
-
-    let Some(evidence) = anchor else {
+            Ok((row, evidence))
+        })
+        .collect::<HttpResult<_>>()?;
+    let Some((_, evidence)) = parsed.iter().find(|(row, evidence)| {
+        row.claim_type == "deployment_inclusion"
+            && evidence.observed_block.is_some()
+            && matches!(
+                evidence.state,
+                crate::verification::ObservationState::Included
+                    | crate::verification::ObservationState::Confirmed
+                    | crate::verification::ObservationState::Spent
+            )
+    }) else {
         return Ok(None);
     };
+    let anchor_checked_at = evidence.checked_at_unix_secs;
+    let claims = parsed
+        .iter()
+        .filter(|(_, evidence)| evidence.checked_at_unix_secs == anchor_checked_at)
+        .map(|(row, _)| (row.claim_type.clone(), row.id))
+        .collect();
     Ok(Some(PreviousVerification {
-        evidence,
-        claims: latest_claims.into_iter().collect(),
+        evidence: evidence.clone(),
+        claims,
     }))
 }
 
@@ -383,8 +390,13 @@ impl VerificationWorker {
             executable_artifact_sha256: work.executable_artifact_sha256.into(),
         };
 
-        match observe_deployment(
-            &self.rpc,
+        let rpc = self
+            .rpc
+            .select_endpoint()
+            .await
+            .map_err(|error| AppError::ServiceUnavailable(error.to_string()))?;
+        match observe_deployment_on(
+            &rpc,
             &target,
             &executable.bytes,
             self.network.required_confirmations,
@@ -394,8 +406,9 @@ impl VerificationWorker {
         .await
         {
             Ok(evidence) => {
-                let (evidence, superseded_claims) =
-                    self.apply_reorg_transition(previous, evidence).await?;
+                let (evidence, superseded_claims) = self
+                    .apply_reorg_transition(previous, evidence, &rpc)
+                    .await?;
                 let next_check = Utc::now()
                     + chrono::Duration::from_std(self.network.poll_interval)
                         .expect("poll interval fits chrono");
@@ -427,20 +440,18 @@ impl VerificationWorker {
         &self,
         previous: Option<PreviousVerification>,
         current: DeploymentEvidence,
+        rpc: &RpcObservation,
     ) -> HttpResult<(DeploymentEvidence, Vec<(String, Uuid)>)> {
         let Some(previous) = previous else {
             return Ok((current, Vec::new()));
         };
         let canonical = match previous.evidence.observed_block.clone() {
             None => CanonicalLookup::Missing,
-            Some(block) => match self.rpc.select_endpoint().await {
-                Ok(rpc) => match rpc.block_hash(block.number).await {
-                    Ok(hash) => CanonicalLookup::Found(BlockObservation {
-                        number: block.number,
-                        hash,
-                    }),
-                    Err(_) => CanonicalLookup::Unavailable,
-                },
+            Some(block) => match rpc.block_hash(block.number).await {
+                Ok(hash) => CanonicalLookup::Found(BlockObservation {
+                    number: block.number,
+                    hash,
+                }),
                 Err(_) => CanonicalLookup::Unavailable,
             },
         };
