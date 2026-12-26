@@ -716,7 +716,10 @@ impl VerificationWorker {
 
     fn outcome_for_rpc_error(&self, lease: &crate::jobs::JobLease, error: &RpcError) -> JobOutcome {
         let class = match error {
-            RpcError::GenesisMismatch { .. } => FailureClass::Permanent,
+            // These identify a worker/endpoint configuration problem, not an
+            // invalid deployment. Dead-letter them so the existing audited
+            // requeue route can resume the job after the endpoint is repaired.
+            RpcError::GenesisMismatch { .. } => FailureClass::Configuration,
             RpcError::Observation(error) => match error {
                 EvidenceError::BlockAboveTip
                 | EvidenceError::InconsistentBlockIdentity
@@ -726,10 +729,16 @@ impl VerificationWorker {
                 | EvidenceError::UnsupportedVersion
                 | EvidenceError::InvalidTimestamps => FailureClass::Permanent,
             },
-            RpcError::Http { status, .. } => reqwest::StatusCode::from_u16(*status)
-                .ok()
-                .and_then(FailureClass::from_http_status)
-                .unwrap_or(FailureClass::Permanent),
+            RpcError::Http { status, .. } => {
+                if *status == reqwest::StatusCode::UNAUTHORIZED.as_u16() {
+                    FailureClass::Configuration
+                } else {
+                    reqwest::StatusCode::from_u16(*status)
+                        .ok()
+                        .and_then(FailureClass::from_http_status)
+                        .unwrap_or(FailureClass::Permanent)
+                }
+            }
             RpcError::Transport { .. }
             | RpcError::ResponseTooLarge { .. }
             | RpcError::Malformed { .. }
@@ -996,6 +1005,23 @@ mod tests {
         assert!(matches!(
             decision_to_job_outcome(decision, "invalid deployment".into()),
             crate::jobs::JobOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn configuration_failure_enters_audited_dead_letter_recovery() {
+        let policy = RetryPolicy::new(20, Duration::from_secs(30)).unwrap();
+        let decision = policy.decide(
+            AttemptOutcome::Failure {
+                class: FailureClass::Configuration,
+                retry_after: None,
+            },
+            0,
+        );
+        assert_eq!(decision, RetryDecision::DeadLetter { failed_attempts: 1 });
+        assert!(matches!(
+            decision_to_job_outcome(decision, "RPC endpoint configuration".into()),
+            crate::jobs::JobOutcome::DeadLetter { .. }
         ));
     }
 }
