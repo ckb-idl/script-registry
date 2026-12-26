@@ -36,6 +36,15 @@ pub struct JobLease {
     pub attempt_number: i32,
 }
 
+/// A registry-issued IDL binding claim to persist with deployment evidence.
+/// The interface artifact belongs to the same release as the deployment.
+#[derive(Debug, Clone)]
+pub struct IdlBindingClaim {
+    pub interface_artifact_id: Uuid,
+    pub status: String,
+    pub evidence: serde_json::Value,
+}
+
 #[derive(Debug, Clone)]
 pub enum JobOutcome {
     Succeeded,
@@ -335,7 +344,7 @@ pub async fn complete_with_evidence(
     evidence: &DeploymentEvidence,
     outcome: JobOutcome,
 ) -> HttpResult<()> {
-    complete_with_evidence_and_supersession(pool, lease, evidence, outcome, &[]).await
+    complete_with_evidence_and_binding(pool, lease, evidence, outcome, None, &[]).await
 }
 
 /// Persist evidence and optionally link each newly inserted claim to the
@@ -345,6 +354,21 @@ pub async fn complete_with_evidence_and_supersession(
     lease: &JobLease,
     evidence: &DeploymentEvidence,
     outcome: JobOutcome,
+    superseded_claims: &[(String, Uuid)],
+) -> HttpResult<()> {
+    complete_with_evidence_and_binding(pool, lease, evidence, outcome, None, superseded_claims)
+        .await
+}
+
+/// Persist deployment evidence and an optional IDL-binding claim atomically.
+/// Historical claims are immutable; a replacement may link to the previous
+/// claim of the same type through `superseded_claims`.
+pub async fn complete_with_evidence_and_binding(
+    pool: &PgPool,
+    lease: &JobLease,
+    evidence: &DeploymentEvidence,
+    outcome: JobOutcome,
+    idl_binding: Option<&IdlBindingClaim>,
     superseded_claims: &[(String, Uuid)],
 ) -> HttpResult<()> {
     let evidence_json = serde_json::to_value(evidence)
@@ -443,12 +467,58 @@ pub async fn complete_with_evidence_and_supersession(
             .map_err(AppError::from)?;
         }
     }
+    if let Some(binding) = idl_binding {
+        let claim_type = "idl_binding";
+        let supersedes_claim_id = superseded_claims
+            .iter()
+            .find(|(previous_type, _)| previous_type == claim_type)
+            .map(|(_, claim_id)| *claim_id);
+        let inserted_claim_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO verification_claims \
+             (release_id, deployment_reference_id, interface_artifact_id, claim_type, status, issuer, evidence, observed_at, expires_at, supersedes_claim_id) \
+             VALUES ($1, $2, $3, 'idl_binding'::verification_claim_type, $4::verification_claim_status, 'registry', $5, to_timestamp($6::double precision), to_timestamp($6::double precision) + ($7 * interval '1 second'), $8) \
+             RETURNING id",
+        )
+        .bind(release_id)
+        .bind(deployment_id)
+        .bind(binding.interface_artifact_id)
+        .bind(&binding.status)
+        .bind(&binding.evidence)
+        .bind(i64::try_from(evidence.observed_at_unix_secs).unwrap_or(i64::MAX))
+        .bind(i64::try_from(crate::read::VERIFICATION_FRESHNESS_SECS).unwrap_or(i64::MAX))
+        .bind(supersedes_claim_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(AppError::from)?;
+        if let Some(previous_claim_id) = supersedes_claim_id {
+            sqlx::query(
+                "INSERT INTO audit_events (action, subject_type, subject_ref, metadata) \
+                 VALUES ('verification_claim_superseded', 'verification_claim', $1, $2)",
+            )
+            .bind(inserted_claim_id.to_string())
+            .bind(serde_json::json!({
+                "supersedes_claim_id": previous_claim_id,
+                "reason": "reorg",
+            }))
+            .execute(&mut *transaction)
+            .await
+            .map_err(AppError::from)?;
+        }
+    }
+    let audit_metadata = if let Some(binding) = idl_binding {
+        serde_json::json!({
+            "deployment_evidence": evidence_json,
+            "idl_binding": binding.evidence,
+        })
+    } else {
+        evidence_json.clone()
+    };
     sqlx::query(
         "INSERT INTO audit_events (action, subject_type, subject_ref, metadata) \
          VALUES ('verification_claim_recorded', 'deployment_reference', $1, $2)",
     )
     .bind(deployment_id.to_string())
-    .bind(&evidence_json)
+    .bind(audit_metadata)
     .execute(&mut *transaction)
     .await
     .map_err(AppError::from)?;

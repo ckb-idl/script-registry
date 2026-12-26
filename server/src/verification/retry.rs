@@ -27,9 +27,14 @@ pub enum FailureClass {
     /// Transport errors, timeouts, rate limiting, server errors, or an
     /// inconclusive/malformed upstream response. These do not prove invalidity.
     Transient,
-    /// A deterministic invalid deployment or an operator configuration problem.
-    /// A genesis mismatch must also disable that endpoint in the future adapter.
+    /// A deterministic invalid deployment. These failures are terminal and
+    /// are not eligible for the audited dead-letter recovery path.
     Permanent,
+    /// The worker cannot currently use its configured RPC endpoint (for
+    /// example, an authentication failure or a genesis mismatch). These are
+    /// dead-lettered immediately so an operator can repair the endpoint and
+    /// explicitly requeue the job without repeatedly probing bad config.
+    Configuration,
 }
 
 impl FailureClass {
@@ -167,6 +172,14 @@ impl RetryPolicy {
                 class: FailureClass::Permanent,
                 ..
             } => return RetryDecision::TerminalFailure,
+            AttemptOutcome::Failure {
+                class: FailureClass::Configuration,
+                ..
+            } => {
+                return RetryDecision::DeadLetter {
+                    failed_attempts: previous_failures.saturating_add(1),
+                };
+            }
             AttemptOutcome::Failure {
                 class: FailureClass::Transient,
                 retry_after,
@@ -316,6 +329,16 @@ mod tests {
         );
         assert_eq!(decision, RetryDecision::TerminalFailure);
         assert_eq!(decision.job_state(), JobState::Failed);
+        assert_eq!(
+            policy.decide(
+                AttemptOutcome::Failure {
+                    class: FailureClass::Configuration,
+                    retry_after: None,
+                },
+                0,
+            ),
+            RetryDecision::DeadLetter { failed_attempts: 1 }
+        );
         assert_eq!(
             RetryPolicy::new(1, Duration::from_secs(30))
                 .unwrap()

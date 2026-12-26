@@ -7,6 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     routing::post,
 };
+use ckb_idl_cli::hash::ckb_data_hash;
 use object_store::{ObjectStoreExt, local::LocalFileSystem};
 use script_registry_server::db::database;
 use script_registry_server::jobs::{
@@ -171,6 +172,48 @@ async fn pending_ckb_rpc(Json(request): Json<Value>) -> Json<Value> {
         "get_transaction" => json!({
             "transaction": {},
             "tx_status": { "status": "pending" }
+        }),
+        _ => Value::Null,
+    };
+    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+}
+
+fn integration_canonical_idl() -> &'static [u8] {
+    br#"{"idl_version":"0.1.0","interfaces":[{"encoding":{"id":"ckb-idl-linear-0.1.0"},"fields":[{"name":"preimage","required":true,"type":"bytes"}],"id":"lock_witness","kind":"witness_args.lock"}]}"#
+}
+
+fn integration_bound_executable() -> Vec<u8> {
+    let mut bytes = b"bound integration executable".to_vec();
+    let digest: [u8; 32] = Sha256::digest(integration_canonical_idl()).into();
+    bytes.extend_from_slice(&[1, 0]);
+    bytes.extend_from_slice(&digest);
+    bytes.extend_from_slice(&34_u32.to_le_bytes());
+    bytes.extend_from_slice(b"CKBIDL\0\0");
+    bytes
+}
+
+async fn bound_ckb_rpc(Json(request): Json<Value>) -> Json<Value> {
+    let method = request["method"].as_str().unwrap_or_default();
+    let result = match method {
+        "get_block_hash" if request["params"][0] == "0x0" => {
+            Value::String(format!("0x{}", "33".repeat(32)))
+        }
+        "get_block_hash" => Value::String(format!("0x{}", "11".repeat(32))),
+        "get_tip_block_number" => Value::String("0x1".into()),
+        "get_transaction" => json!({
+            "transaction": {},
+            "tx_status": {
+                "status": "committed",
+                "block_hash": format!("0x{}", "11".repeat(32)),
+                "block_number": "0x1"
+            }
+        }),
+        "get_live_cell" => json!({
+            "status": "live",
+            "cell": {
+                "data": { "content": format!("0x{}", hex::encode(integration_bound_executable())) },
+                "output": { "type": null }
+            }
         }),
         _ => Value::Null,
     };
@@ -1316,6 +1359,183 @@ async fn m1_schema_enforces_publication_boundaries() {
             "pending"
         );
 
+        let bound_bytes = integration_bound_executable();
+        let bound_sha256 = format!("0x{}", hex::encode(Sha256::digest(&bound_bytes)));
+        let bound_upload = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/artifacts")
+                    .header("content-type", EXECUTABLE_MEDIA_TYPE)
+                    .header("x-artifact-kind", "executable")
+                    .header("x-artifact-sha256", &bound_sha256)
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(bound_bytes.clone()))
+                    .expect("build bound executable upload"),
+            )
+            .await
+            .expect("serve bound executable upload");
+        assert_eq!(bound_upload.status(), StatusCode::CREATED);
+        let bound_tx_hash = format!("0x{}", "66".repeat(32));
+        let bound_code_hash = format!("0x{}", hex::encode(ckb_data_hash(&bound_bytes)));
+        let bound_release = json!({
+            "version": "1.0.5",
+            "metadata": {},
+            "deployments": [{
+                "network": "ckb_testnet",
+                "transaction_hash": bound_tx_hash,
+                "output_index": 0,
+                "hash_type": "data",
+                "code_hash": bound_code_hash
+            }],
+            "artifacts": [
+                {"sha256": bound_sha256, "role": "executable", "filename": "bound_lock"},
+                {"sha256": idl_sha256, "role": "idl", "filename": "idl.json"}
+            ]
+        });
+        let bound_published = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(bound_release.to_string()))
+                    .expect("build bound release"),
+            )
+            .await
+            .expect("serve bound release");
+        assert_eq!(bound_published.status(), StatusCode::CREATED);
+        let bound_deployment_id: Uuid = sqlx::query_scalar(
+            "SELECT deployment_references.id FROM deployment_references \
+             INNER JOIN releases ON releases.id = deployment_references.release_id \
+             WHERE releases.normalized_version = '1.0.5'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("find bound deployment");
+        sqlx::query(
+            "UPDATE verification_jobs SET available_at = now() + interval '1 hour' \
+             WHERE deployment_reference_id <> $1",
+        )
+        .bind(bound_deployment_id)
+        .execute(&pool)
+        .await
+        .expect("isolate bound verification job");
+
+        let bound_rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bound mock CKB RPC");
+        let bound_rpc_address = bound_rpc_listener
+            .local_addr()
+            .expect("read bound mock RPC address");
+        let bound_rpc_server = tokio::spawn(async move {
+            axum::serve(
+                bound_rpc_listener,
+                Router::new().route("/", post(bound_ckb_rpc)),
+            )
+            .await
+            .expect("serve bound mock CKB RPC");
+        });
+        let bound_network = CkbNetworkConfig {
+            slug: "ckb_testnet".to_string(),
+            display_name: "CKB Testnet".to_string(),
+            genesis_hash: [0x33; 32],
+            rpc_urls: vec![reqwest::Url::parse(&format!("http://{bound_rpc_address}/")).unwrap()],
+            request_timeout: Duration::from_secs(2),
+            max_concurrency: 1,
+            poll_interval: Duration::from_secs(1),
+            required_confirmations: 1,
+            reorg_recheck_depth: 1,
+            max_retry_attempts: 3,
+        };
+        let bound_worker = VerificationWorker::new(
+            pool.clone(),
+            Arc::new(ArtifactService::new(
+                auth_state.storage.clone(),
+                pool.clone(),
+                Default::default(),
+            )),
+            Arc::new(CkbRpcClient::new(&bound_network).expect("create bound RPC client")),
+            bound_network,
+            "bound-integration-worker".to_string(),
+            Duration::from_secs(30),
+            1,
+        )
+        .expect("create bound integration worker");
+        bound_worker
+            .run_once()
+            .await
+            .expect("verify bound deployment");
+        let binding_status: String = sqlx::query_scalar(
+            "SELECT status::text FROM verification_claims \
+             WHERE deployment_reference_id = $1 AND claim_type = 'idl_binding'::verification_claim_type \
+             ORDER BY recorded_at DESC LIMIT 1",
+        )
+        .bind(bound_deployment_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read IDL binding claim");
+        assert_eq!(binding_status, "verified");
+        let bound_read = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.5")
+                    .body(Body::empty())
+                    .expect("build bound release read"),
+            )
+            .await
+            .expect("serve bound release read");
+        let bound_read: Value = serde_json::from_slice(
+            &to_bytes(bound_read.into_body(), usize::MAX)
+                .await
+                .expect("read bound release"),
+        )
+        .expect("decode bound release");
+        assert_eq!(
+            bound_read["deployments"][0]["verification"]["idl_binding"],
+            "verified"
+        );
+        bound_rpc_server.abort();
+
+        let attestation = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.1/interface-attestation")
+                    .header("content-type", "application/json")
+                    .header("cookie", format!("registry_session={owner_session}"))
+                    .body(Body::from(json!({"idl_sha256": idl_sha256}).to_string()))
+                    .expect("build legacy attestation"),
+            )
+            .await
+            .expect("serve legacy attestation");
+        assert_eq!(attestation.status(), StatusCode::CREATED);
+        let attested_read = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.1")
+                    .body(Body::empty())
+                    .expect("build attested release read"),
+            )
+            .await
+            .expect("serve attested release read");
+        let attested_read: Value = serde_json::from_slice(
+            &to_bytes(attested_read.into_body(), usize::MAX)
+                .await
+                .expect("read attested release"),
+        )
+        .expect("decode attested release");
+        assert_eq!(
+            attested_read["legacy_interface_attestation"],
+            "publisher_attested"
+        );
+
         let first = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -1385,7 +1605,29 @@ async fn m1_schema_enforces_publication_boundaries() {
         )
         .expect("decode fourth page");
         assert_ne!(third["items"][0]["id"], fourth["items"][0]["id"]);
-        assert!(fourth["page"]["next_cursor"].is_null());
+        let fourth_cursor = fourth["page"]["next_cursor"]
+            .as_str()
+            .expect("fourth page cursor for the added bound release");
+        let fifth = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={fourth_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build fifth page"),
+            )
+            .await
+            .expect("serve fifth page");
+        let fifth: serde_json::Value = serde_json::from_slice(
+            &to_bytes(fifth.into_body(), usize::MAX)
+                .await
+                .expect("read fifth page"),
+        )
+        .expect("decode fifth page");
+        assert_ne!(fourth["items"][0]["id"], fifth["items"][0]["id"]);
+        assert!(fifth["page"]["next_cursor"].is_null());
         let bad_limit = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(
@@ -1719,7 +1961,7 @@ async fn m1_schema_enforces_publication_boundaries() {
     assert_eq!(artifact_metadata, ("other".to_string(), "none".to_string()));
     assert!(
         sqlx::query("UPDATE artifacts SET byte_length = 3 WHERE sha256 = $1")
-            .bind(&artifact_hash.clone())
+            .bind(artifact_hash.clone())
             .execute(&pool)
             .await
             .is_err(),

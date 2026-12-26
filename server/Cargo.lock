@@ -717,7 +717,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28cc673b75baf28a44f338b0b395f1ff558059778c5b0dbd331ecb350e1035af"
 dependencies = [
  "ckb-hash 0.202.0",
- "ckb-idl-client",
+ "ckb-idl-client 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "clap",
  "libc",
  "serde",
@@ -733,6 +733,23 @@ name = "ckb-idl-client"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccec25c3e9129ce73ea36257f08142dded09c881e67e5a9ad1fbf49d1ccf2a5c"
+dependencies = [
+ "blake2b_simd",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "serde_path_to_error",
+ "sha2 0.11.3",
+ "thiserror 2.0.22",
+ "tokio",
+]
+
+[[package]]
+name = "ckb-idl-client"
+version = "0.1.0"
+source = "git+https://github.com/OWK50GA/ckb-idl-client.git?rev=ed5668441cb9cba706c0f92b8fa8b53999551ff0#ed5668441cb9cba706c0f92b8fa8b53999551ff0"
 dependencies = [
  "blake2b_simd",
  "hex",
@@ -3824,6 +3841,7 @@ dependencies = [
  "chrono",
  "ckb-hash 1.1.1",
  "ckb-idl-cli",
+ "ckb-idl-client 0.1.0 (git+https://github.com/OWK50GA/ckb-idl-client.git?rev=ed5668441cb9cba706c0f92b8fa8b53999551ff0)",
  "ckb-jsonrpc-types",
  "ckb-sdk",
  "ckb-types",

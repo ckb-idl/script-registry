@@ -9,9 +9,9 @@ use crate::handlers::{
     health::{HealthResponse, ReadyResponse},
     publication::{
         ArtifactResponse, CreateNamespaceRequest, CreatePackageRequest, DeploymentInput,
-        DeploymentResponse, GrantPublisherRequest, MembershipResponse, NamespaceResponse,
-        PackageResponse, PublishReleaseRequest, RegisterDeploymentRequest, ReleaseArtifactInput,
-        ReleaseResponse,
+        DeploymentResponse, GrantPublisherRequest, LegacyInterfaceAttestationRequest,
+        LegacyInterfaceAttestationResponse, MembershipResponse, NamespaceResponse, PackageResponse,
+        PublishReleaseRequest, RegisterDeploymentRequest, ReleaseArtifactInput, ReleaseResponse,
     },
     read::{
         NamespacePage, PackagePage, PublicArtifactAttachment, PublicDeployment, PublicNamespace,
@@ -67,6 +67,7 @@ impl Modify for CookieAuthAddon {
         crate::handlers::publication::upload_artifact,
         crate::handlers::publication::publish_release,
         crate::handlers::publication::register_deployment,
+        crate::handlers::publication::attest_legacy_interface,
         crate::handlers::read::list_namespaces,
         crate::handlers::read::get_namespace,
         crate::handlers::read::list_packages,
@@ -102,6 +103,8 @@ impl Modify for CookieAuthAddon {
             ReleaseArtifactInput,
             ReleaseResponse,
             RegisterDeploymentRequest,
+            LegacyInterfaceAttestationRequest,
+            LegacyInterfaceAttestationResponse,
             NamespacePage,
             PackagePage,
             ReleasePage,
@@ -148,5 +151,9 @@ mod tests {
                 "#/components/schemas/VellumProfile"
             );
         }
+        assert!(paths[
+            "/namespaces/{namespace}/packages/{package}/releases/{version}/interface-attestation"
+        ]["post"]["security"][0]["cookieAuth"]
+            .is_array());
     }
 }

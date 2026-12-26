@@ -149,6 +149,22 @@ pub struct DeploymentResponse {
     pub registration_kind: String,
 }
 
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct LegacyInterfaceAttestationRequest {
+    /// SHA-256 digest of the IDL artifact attached to this release.
+    pub idl_sha256: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct LegacyInterfaceAttestationResponse {
+    pub id: Uuid,
+    pub release_id: Uuid,
+    pub interface_artifact_sha256: String,
+    pub attested_by_publisher_id: Uuid,
+}
+
+type ExistingDeploymentRow = (Uuid, Uuid, Vec<u8>, i64, String, Vec<u8>, Uuid, String);
+
 #[utoipa::path(
     post,
     path = "/namespaces",
@@ -625,7 +641,7 @@ pub async fn register_deployment(
         )
     })?;
 
-    let existing: Option<(Uuid, Uuid, Vec<u8>, i64, String, Vec<u8>, Uuid, String)> =
+    let existing: Option<ExistingDeploymentRow> =
         sqlx::query_as(
         "SELECT id, executable_artifact_id, transaction_hash, output_index, declared_hash_type::text, declared_code_hash, registered_by_publisher_id, registration_kind::text FROM deployment_references \
          WHERE release_id = $1 AND network_id = $2 AND transaction_hash = $3 AND output_index = $4",
@@ -723,6 +739,133 @@ pub async fn register_deployment(
             code_hash: format!("0x{}", hex::encode(code_hash)),
             registered_by_publisher_id: publisher.publisher_id,
             registration_kind: registration_kind.to_string(),
+        }),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/namespaces/{namespace}/packages/{package}/releases/{version}/interface-attestation",
+    params(("namespace" = String, Path), ("package" = String, Path), ("version" = String, Path)),
+    request_body = LegacyInterfaceAttestationRequest,
+    security(("cookieAuth" = [])),
+    responses((status = 201, body = LegacyInterfaceAttestationResponse), (status = 200, body = LegacyInterfaceAttestationResponse), (status = 401), (status = 403), (status = 404), (status = 409), (status = 422))
+)]
+pub async fn attest_legacy_interface(
+    State(state): State<AppState>,
+    publisher: AuthenticatedPublisher,
+    Path((namespace_name, package_name, version)): Path<(String, String, String)>,
+    Json(request): Json<LegacyInterfaceAttestationRequest>,
+) -> HttpResult<(StatusCode, Json<LegacyInterfaceAttestationResponse>)> {
+    let namespace_name = normalized_identifier("namespace", &namespace_name)?;
+    let package_name = normalized_identifier("package", &package_name)?;
+    let version = normalized_version(&version)?;
+    let requested_digest = sha256_bytes("idl_sha256", &request.idl_sha256)?;
+
+    let mut transaction = state.db.begin().await.map_err(AppError::from)?;
+    let release: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT releases.id, namespaces.id FROM releases \
+         INNER JOIN packages ON packages.id = releases.package_id \
+         INNER JOIN namespaces ON namespaces.id = packages.namespace_id \
+         WHERE namespaces.normalized_name = $1 \
+           AND packages.normalized_name = $2 \
+           AND releases.normalized_version = $3 \
+           AND packages.archived_at IS NULL \
+         FOR UPDATE OF releases",
+    )
+    .bind(&namespace_name)
+    .bind(&package_name)
+    .bind(&version)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let Some((release_id, namespace_id)) = release else {
+        return Err(AppError::NotFound("release was not found".to_string()));
+    };
+    require_namespace_permission_locked(
+        &mut transaction,
+        publisher.publisher_id,
+        namespace_id,
+        NamespacePermission::Publish,
+    )
+    .await?;
+    let attachment: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, artifact_sha256 FROM release_artifacts \
+         WHERE release_id = $1 AND role = 'idl'::artifact_role",
+    )
+    .bind(release_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let Some((interface_artifact_id, artifact_digest)) = attachment else {
+        return Err(AppError::UnprocessableEntity(
+            "legacy interface attestation requires an IDL artifact attached to the release"
+                .to_string(),
+        ));
+    };
+    if artifact_digest != requested_digest {
+        return Err(AppError::UnprocessableEntity(
+            "idl_sha256 does not match the release IDL attachment".to_string(),
+        ));
+    }
+    let evidence = serde_json::json!({
+        "schema_version": 1,
+        "method": "publisher_attestation",
+        "idl_sha256": hex_digest(&requested_digest),
+        "attested_by_publisher_id": publisher.publisher_id,
+    });
+    let inserted_id: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO verification_claims \
+         (release_id, interface_artifact_id, claim_type, status, issuer, issuer_publisher_id, evidence) \
+         VALUES ($1, $2, 'legacy_interface_attestation'::verification_claim_type, 'verified', 'publisher', $3, $4) \
+         ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(release_id)
+    .bind(interface_artifact_id)
+    .bind(publisher.publisher_id)
+    .bind(&evidence)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(AppError::from)?;
+    let created = inserted_id.is_some();
+    let id = if let Some(id) = inserted_id {
+        record_audit(
+            &mut transaction,
+            publisher.publisher_id,
+            "legacy_interface_attested",
+            "release",
+            release_id.to_string(),
+            evidence.clone(),
+        )
+        .await?;
+        id
+    } else {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM verification_claims \
+             WHERE release_id = $1 AND interface_artifact_id = $2 \
+               AND issuer = 'publisher'::verification_claim_issuer \
+               AND issuer_publisher_id = $3 \
+               AND claim_type = 'legacy_interface_attestation'::verification_claim_type",
+        )
+        .bind(release_id)
+        .bind(interface_artifact_id)
+        .bind(publisher.publisher_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(AppError::from)?
+    };
+    transaction.commit().await.map_err(AppError::from)?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(LegacyInterfaceAttestationResponse {
+            id,
+            release_id,
+            interface_artifact_sha256: hex_digest(&requested_digest),
+            attested_by_publisher_id: publisher.publisher_id,
         }),
     ))
 }

@@ -3,7 +3,9 @@
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
+use ckb_idl_client::{BindingVerificationReport, IdlClient};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgPool};
 use tokio::{
     sync::watch,
@@ -17,8 +19,8 @@ use crate::{
     config::CkbNetworkConfig,
     error::{AppError, HttpResult},
     jobs::{
-        JobOutcome, claim_next_for_network, complete, complete_with_evidence,
-        complete_with_evidence_and_supersession, outcome_for_evidence as base_outcome_for_evidence,
+        IdlBindingClaim, JobOutcome, claim_next_for_network, complete,
+        complete_with_evidence_and_binding, outcome_for_evidence as base_outcome_for_evidence,
         schedule_stale_revalidations,
     },
     rpc::{CkbRpcClient, DeploymentTarget, RpcError, RpcObservation, observe_deployment_on},
@@ -45,6 +47,12 @@ struct VerificationWorkRow {
 struct PreviousClaimRow {
     id: Uuid,
     claim_type: String,
+    evidence: Value,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct PreviousBindingClaimRow {
+    id: Uuid,
     evidence: Value,
 }
 
@@ -107,6 +115,29 @@ pub async fn load_verification_work(
     })
 }
 
+async fn load_idl_artifact(
+    pool: &PgPool,
+    deployment_reference_id: Uuid,
+) -> HttpResult<Option<(Uuid, Hash32)>> {
+    let row = sqlx::query_as::<_, (Uuid, Vec<u8>)>(
+        "SELECT attachments.id, artifacts.sha256 \
+         FROM deployment_references AS deployments \
+         INNER JOIN release_artifacts AS attachments \
+             ON attachments.release_id = deployments.release_id \
+            AND attachments.role = 'idl' \
+         INNER JOIN artifacts \
+             ON artifacts.sha256 = attachments.artifact_sha256 \
+            AND artifacts.kind = 'idl' \
+         WHERE deployments.id = $1",
+    )
+    .bind(deployment_reference_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?;
+    row.map(|(id, digest)| fixed_hash("IDL artifact SHA-256", digest).map(|digest| (id, digest)))
+        .transpose()
+}
+
 async fn load_previous_verification(
     pool: &PgPool,
     deployment_reference_id: Uuid,
@@ -116,6 +147,7 @@ async fn load_previous_verification(
          FROM verification_claims
          WHERE deployment_reference_id = $1
            AND issuer = 'registry'::verification_claim_issuer
+           AND claim_type IN ('deployment_inclusion', 'deployment_identity', 'deployment_liveness')
          ORDER BY claim_type, recorded_at DESC, id DESC",
     )
     .bind(deployment_reference_id)
@@ -138,21 +170,48 @@ async fn load_previous_verification(
     let Some((_, evidence)) = parsed.iter().find(|(row, evidence)| {
         row.claim_type == "deployment_inclusion"
             && evidence.observed_block.is_some()
-            && matches!(
+            && (matches!(
                 evidence.state,
                 crate::verification::ObservationState::Included
                     | crate::verification::ObservationState::Confirmed
                     | crate::verification::ObservationState::Spent
-            )
+            ) || (matches!(
+                evidence.state,
+                crate::verification::ObservationState::Reorged
+            ) && evidence
+                .failure
+                .as_ref()
+                .is_none_or(|failure| failure.code != "noncanonical_inclusion")))
     }) else {
         return Ok(None);
     };
     let anchor_checked_at = evidence.checked_at_unix_secs;
-    let claims = parsed
+    let mut claims = parsed
         .iter()
         .filter(|(_, evidence)| evidence.checked_at_unix_secs == anchor_checked_at)
         .map(|(row, _)| (row.claim_type.clone(), row.id))
-        .collect();
+        .collect::<Vec<_>>();
+    let binding_claims = sqlx::query_as::<_, PreviousBindingClaimRow>(
+        "SELECT id, evidence
+         FROM verification_claims
+         WHERE deployment_reference_id = $1
+           AND issuer = 'registry'::verification_claim_issuer
+           AND claim_type = 'idl_binding'::verification_claim_type
+         ORDER BY recorded_at DESC, id DESC",
+    )
+    .bind(deployment_reference_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+    if let Some(binding_claim) = binding_claims.into_iter().find(|binding_claim| {
+        binding_claim
+            .evidence
+            .get("checked_at_unix_secs")
+            .and_then(Value::as_u64)
+            == Some(anchor_checked_at)
+    }) {
+        claims.push(("idl_binding".to_string(), binding_claim.id));
+    }
     Ok(Some(PreviousVerification {
         evidence: evidence.clone(),
         claims,
@@ -176,6 +235,121 @@ fn parse_hash_type(value: &str) -> Result<HashType, AppError> {
             "deployment has unsupported CKB hash type '{other}'"
         ))),
     }
+}
+
+fn build_idl_binding_claim(
+    interface_artifact_id: Uuid,
+    idl_bytes: &[u8],
+    executable_bytes: &[u8],
+    evidence: &DeploymentEvidence,
+) -> Option<IdlBindingClaim> {
+    let failure = evidence.failure.as_ref();
+    if failure.is_some_and(|failure| failure.code == "executable_mismatch") {
+        return Some(IdlBindingClaim {
+            interface_artifact_id,
+            status: "failed".into(),
+            evidence: binding_failure_evidence(
+                idl_bytes,
+                evidence,
+                "executable_mismatch",
+                "deployed cell bytes do not match the executable used for binding verification",
+                Some(false),
+            ),
+        });
+    }
+    if matches!(
+        evidence.state,
+        crate::verification::ObservationState::Reorged
+    ) {
+        return Some(IdlBindingClaim {
+            interface_artifact_id,
+            status: "unavailable".into(),
+            evidence: binding_failure_evidence(
+                idl_bytes,
+                evidence,
+                "noncanonical_inclusion",
+                "binding evidence is inconclusive because the deployment inclusion is non-canonical",
+                None,
+            ),
+        });
+    }
+    if !matches!(
+        evidence.state,
+        crate::verification::ObservationState::Included
+            | crate::verification::ObservationState::Confirmed
+    ) || evidence.observed_code_hash.is_none()
+    {
+        // Pending, unavailable, rejected, and spent observations do not have
+        // fresh executable bytes with which to establish a new binding claim.
+        return None;
+    }
+
+    match IdlClient::verify_binding(executable_bytes, idl_bytes) {
+        Ok(report) => Some(IdlBindingClaim {
+            interface_artifact_id,
+            status: "verified".into(),
+            evidence: binding_success_evidence(report, evidence),
+        }),
+        Err(error) => Some(IdlBindingClaim {
+            interface_artifact_id,
+            status: "failed".into(),
+            evidence: binding_failure_evidence(
+                idl_bytes,
+                evidence,
+                error.category(),
+                &error.to_string(),
+                Some(true),
+            ),
+        }),
+    }
+}
+
+fn binding_success_evidence(
+    report: BindingVerificationReport,
+    deployment: &DeploymentEvidence,
+) -> Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "method": "binding_trailer_1",
+        "idl_sha256": format!("0x{}", hex::encode(report.idl_sha256)),
+        "executable_artifact_sha256": deployment.executable_artifact_sha256,
+        "deployed_executable_match": true,
+        "trailer_version": report.trailer_version,
+        "trailer_flags": report.trailer_flags,
+        "clean_executable_bytes": report.clean_executable_bytes,
+        "bound_code_data_bytes": report.bound_code_data_bytes,
+        "observed_code_hash": deployment.observed_code_hash,
+        "observed_block": deployment.observed_block,
+        "checked_at_unix_secs": deployment.checked_at_unix_secs,
+        "rpc_endpoint_identifier": deployment.rpc_endpoint_identifier,
+        "worker_version": deployment.worker_version,
+    })
+}
+
+fn binding_failure_evidence(
+    idl_bytes: &[u8],
+    deployment: &DeploymentEvidence,
+    code: &str,
+    message: &str,
+    deployed_executable_match: Option<bool>,
+) -> Value {
+    let idl_sha256: [u8; 32] = Sha256::digest(idl_bytes).into();
+    let mut evidence = serde_json::json!({
+        "schema_version": 1,
+        "method": "binding_trailer_1",
+        "idl_sha256": format!("0x{}", hex::encode(idl_sha256)),
+        "executable_artifact_sha256": deployment.executable_artifact_sha256,
+        "observed_code_hash": deployment.observed_code_hash,
+        "observed_block": deployment.observed_block,
+        "checked_at_unix_secs": deployment.checked_at_unix_secs,
+        "rpc_endpoint_identifier": deployment.rpc_endpoint_identifier,
+        "worker_version": deployment.worker_version,
+        "failure": { "code": code, "message": message },
+    });
+    if let Some(match_state) = deployed_executable_match {
+        evidence["deployed_executable_match"] = serde_json::json!(match_state);
+    }
+    evidence
 }
 
 #[derive(Clone)]
@@ -369,6 +543,7 @@ impl VerificationWorker {
 
     async fn process_lease(&self, lease: crate::jobs::JobLease) -> HttpResult<()> {
         let work = load_verification_work(&self.pool, lease.job.deployment_reference_id).await?;
+        let idl_artifact = load_idl_artifact(&self.pool, lease.job.deployment_reference_id).await?;
         let previous =
             load_previous_verification(&self.pool, lease.job.deployment_reference_id).await?;
 
@@ -379,6 +554,13 @@ impl VerificationWorker {
             .map_err(|error| {
                 AppError::ServiceUnavailable(format!("executable artifact unavailable: {error}"))
             })?;
+        let idl = if let Some((_, digest)) = idl_artifact.as_ref() {
+            Some(self.artifacts.retrieve(digest.0).await.map_err(|error| {
+                AppError::ServiceUnavailable(format!("IDL artifact unavailable: {error}"))
+            })?)
+        } else {
+            None
+        };
 
         let target = DeploymentTarget {
             network: work.network,
@@ -387,14 +569,17 @@ impl VerificationWorker {
             output_index: work.output_index,
             hash_type: work.hash_type,
             declared_code_hash: work.declared_code_hash,
-            executable_artifact_sha256: work.executable_artifact_sha256.into(),
+            executable_artifact_sha256: work.executable_artifact_sha256,
         };
 
-        let rpc = self
-            .rpc
-            .select_endpoint()
-            .await
-            .map_err(|error| AppError::ServiceUnavailable(error.to_string()))?;
+        let rpc = match self.rpc.select_endpoint().await {
+            Ok(rpc) => rpc,
+            Err(error) => {
+                let outcome = self.outcome_for_rpc_error(&lease, &error);
+                complete(&self.pool, &lease, outcome).await?;
+                return Ok(());
+            }
+        };
         match observe_deployment_on(
             &rpc,
             &target,
@@ -414,15 +599,35 @@ impl VerificationWorker {
                         .expect("poll interval fits chrono");
 
                 let outcome = self.outcome_for_evidence(&lease, &evidence, next_check);
+                let binding = idl_artifact.as_ref().and_then(|(artifact_id, _)| {
+                    build_idl_binding_claim(
+                        *artifact_id,
+                        idl.as_ref()
+                            .expect("IDL artifact was loaded")
+                            .bytes
+                            .as_slice(),
+                        &executable.bytes,
+                        &evidence,
+                    )
+                });
 
                 if superseded_claims.is_empty() {
-                    complete_with_evidence(&self.pool, &lease, &evidence, outcome).await
-                } else {
-                    complete_with_evidence_and_supersession(
+                    complete_with_evidence_and_binding(
                         &self.pool,
                         &lease,
                         &evidence,
                         outcome,
+                        binding.as_ref(),
+                        &[],
+                    )
+                    .await
+                } else {
+                    complete_with_evidence_and_binding(
+                        &self.pool,
+                        &lease,
+                        &evidence,
+                        outcome,
+                        binding.as_ref(),
                         &superseded_claims,
                     )
                     .await
@@ -511,7 +716,10 @@ impl VerificationWorker {
 
     fn outcome_for_rpc_error(&self, lease: &crate::jobs::JobLease, error: &RpcError) -> JobOutcome {
         let class = match error {
-            RpcError::GenesisMismatch { .. } => FailureClass::Permanent,
+            // These identify a worker/endpoint configuration problem, not an
+            // invalid deployment. Dead-letter them so the existing audited
+            // requeue route can resume the job after the endpoint is repaired.
+            RpcError::GenesisMismatch { .. } => FailureClass::Configuration,
             RpcError::Observation(error) => match error {
                 EvidenceError::BlockAboveTip
                 | EvidenceError::InconsistentBlockIdentity
@@ -521,10 +729,16 @@ impl VerificationWorker {
                 | EvidenceError::UnsupportedVersion
                 | EvidenceError::InvalidTimestamps => FailureClass::Permanent,
             },
-            RpcError::Http { status, .. } => reqwest::StatusCode::from_u16(*status)
-                .ok()
-                .and_then(FailureClass::from_http_status)
-                .unwrap_or(FailureClass::Permanent),
+            RpcError::Http { status, .. } => {
+                if *status == reqwest::StatusCode::UNAUTHORIZED.as_u16() {
+                    FailureClass::Configuration
+                } else {
+                    reqwest::StatusCode::from_u16(*status)
+                        .ok()
+                        .and_then(FailureClass::from_http_status)
+                        .unwrap_or(FailureClass::Permanent)
+                }
+            }
             RpcError::Transport { .. }
             | RpcError::ResponseTooLarge { .. }
             | RpcError::Malformed { .. }
@@ -615,14 +829,68 @@ fn decision_to_job_outcome(decision: RetryDecision, message: String) -> JobOutco
 mod tests {
     use std::time::Duration;
 
-    use super::{decision_to_job_outcome, fixed_hash, parse_hash_type};
+    use sha2::Digest;
+
+    use super::{build_idl_binding_claim, decision_to_job_outcome, fixed_hash, parse_hash_type};
     use crate::{
         error::AppError,
         verification::retry::{
             AttemptOutcome, FailureClass, PollReason, RetryDecision, RetryPolicy,
         },
-        verification::{Hash32, HashType},
+        verification::{
+            BlockObservation, DeploymentEvidence, Hash32, HashType, ObservationState,
+            VerificationFailure,
+        },
     };
+
+    fn canonical_idl() -> Vec<u8> {
+        br#"{"idl_version":"0.1.0","interfaces":[{"encoding":{"id":"ckb-idl-linear-0.1.0"},"fields":[],"id":"lock_witness","kind":"witness_args.lock"}]}"#
+            .to_vec()
+    }
+
+    fn bound_executable(idl: &[u8]) -> Vec<u8> {
+        let digest: [u8; 32] = sha2::Sha256::digest(idl).into();
+        let mut bytes = b"clean-executable".to_vec();
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&34_u32.to_le_bytes());
+        bytes.extend_from_slice(b"CKBIDL\0\0");
+        bytes
+    }
+
+    fn evidence(state: ObservationState, failure: Option<&str>) -> DeploymentEvidence {
+        DeploymentEvidence {
+            schema_version: 1,
+            network: "ckb_testnet".into(),
+            network_genesis_hash: Hash32([1; 32]),
+            transaction_hash: Hash32([2; 32]),
+            output_index: 0,
+            executable_artifact_sha256: Hash32([9; 32]),
+            state,
+            observed_block: Some(BlockObservation {
+                hash: Hash32([3; 32]),
+                number: 10,
+            }),
+            observed_tip: Some(BlockObservation {
+                hash: Hash32([4; 32]),
+                number: 11,
+            }),
+            confirmation_count: 2,
+            required_confirmations: std::num::NonZeroU64::new(2).unwrap(),
+            observed_code_hash: Some(Hash32([5; 32])),
+            observed_hash_type: Some(HashType::Data),
+            cell_status: Some(crate::verification::CellStatus::Live),
+            spent_by_transaction_hash: None,
+            observed_at_unix_secs: 10,
+            checked_at_unix_secs: 10,
+            rpc_endpoint_identifier: "testnet-rpc".into(),
+            worker_version: "test".into(),
+            failure: failure.map(|code| VerificationFailure {
+                code: code.into(),
+                message: "test failure".into(),
+            }),
+        }
+    }
 
     #[test]
     fn parses_all_supported_hash_types() {
@@ -641,6 +909,44 @@ mod tests {
         assert_eq!(fixed_hash("digest", vec![7; 32]).unwrap(), Hash32([7; 32]));
         assert!(fixed_hash("digest", vec![7; 31]).is_err());
         assert!(fixed_hash("digest", vec![7; 33]).is_err());
+    }
+
+    #[test]
+    fn records_verified_idl_binding_for_matching_deployed_bytes() {
+        let idl = canonical_idl();
+        let executable = bound_executable(&idl);
+        let claim = build_idl_binding_claim(
+            uuid::Uuid::new_v4(),
+            &idl,
+            &executable,
+            &evidence(ObservationState::Confirmed, None),
+        )
+        .expect("matching executable should produce a binding claim");
+        assert_eq!(claim.status, "verified");
+        assert_eq!(claim.evidence["method"], "binding_trailer_1");
+    }
+
+    #[test]
+    fn distinguishes_executable_mismatch_and_reorg_binding_states() {
+        let idl = canonical_idl();
+        let executable = bound_executable(&idl);
+        let mismatch = build_idl_binding_claim(
+            uuid::Uuid::new_v4(),
+            &idl,
+            &executable,
+            &evidence(ObservationState::Confirmed, Some("executable_mismatch")),
+        )
+        .expect("mismatch should produce a failed claim");
+        assert_eq!(mismatch.status, "failed");
+
+        let reorg = build_idl_binding_claim(
+            uuid::Uuid::new_v4(),
+            &idl,
+            &executable,
+            &evidence(ObservationState::Reorged, Some("noncanonical_inclusion")),
+        )
+        .expect("reorg should produce an unavailable claim");
+        assert_eq!(reorg.status, "unavailable");
     }
 
     #[test]
@@ -699,6 +1005,23 @@ mod tests {
         assert!(matches!(
             decision_to_job_outcome(decision, "invalid deployment".into()),
             crate::jobs::JobOutcome::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn configuration_failure_enters_audited_dead_letter_recovery() {
+        let policy = RetryPolicy::new(20, Duration::from_secs(30)).unwrap();
+        let decision = policy.decide(
+            AttemptOutcome::Failure {
+                class: FailureClass::Configuration,
+                retry_after: None,
+            },
+            0,
+        );
+        assert_eq!(decision, RetryDecision::DeadLetter { failed_attempts: 1 });
+        assert!(matches!(
+            decision_to_job_outcome(decision, "RPC endpoint configuration".into()),
+            crate::jobs::JobOutcome::DeadLetter { .. }
         ));
     }
 }

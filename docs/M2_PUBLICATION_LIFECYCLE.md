@@ -1,8 +1,8 @@
 # M2 publication lifecycle and implementation plan
 
-Status: agreed design; Steps 1–6 are implemented on the current branch. Worker
-startup, historical reorg supersession, freshness scheduling, and IDL-binding
-verification remain later integration work.
+Status: agreed design; Steps 1–7 are implemented on the current branch. The
+remaining M2 boundary is live testnet evidence, deployment supervision, and
+reference-script demonstration.
 Reviewed against the local checkout on 2026-12-21. Checkboxes below represent
 implementation, not approval of the design. This document does not close an issue.
 
@@ -174,6 +174,12 @@ exist; process-level signal-shutdown testing remains operational follow-up.
 - [x] Schedule revalidation and define freshness/expiry. Registry claims receive
   an expiry time, and the worker requeues only previously successful jobs whose
   latest claims are stale; old evidence remains immutable.
+- [x] Verify Binding Trailer 1 commitments against the exact release executable
+  and IDL bytes after the observed cell bytes match, recording an immutable
+  `idl_binding` claim with explicit trailer and observation evidence.
+- [x] Record explicit publisher-issued legacy interface attestations separately
+  from cryptographic binding, and expose them as `publisher_attested` in public
+  release reads.
 
 Pass condition: the adapter, worker, and leased-job persistence path produce
 inspectable evidence for IDL and no-IDL deployments, with explicit failure
@@ -223,12 +229,11 @@ evidence remain.
   present. Explain RPC trust and all unavailable/stale cases.
 - [ ] Link implementation PRs and passing integration evidence. Complete the
   reference-script testnet demonstration and M2 report under #16; live testnet
-  evidence and the remaining retry/IDL-binding work remain outstanding.
+  evidence and deployment supervision/observability remain outstanding.
 
-Local bundle validation and on-chain IDL binding/legacy attestation integrate with
-#14; they must not be represented as already delivered by this plan. Usage
-statistics and candidate discovery are separate work, not prerequisites silently
-added to #12/#13 here.
+Local bundle validation, on-chain IDL binding, and legacy attestation now
+integrate with #14. Usage statistics and candidate discovery are separate work,
+not prerequisites silently added to #12/#13 here.
 
 ## Current issue assessment
 

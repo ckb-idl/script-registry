@@ -151,7 +151,7 @@ pub async fn get_exact(
         }
     };
 
-    let actual_size = u64::try_from(result.meta.size).expect("object sizes fit in u64");
+    let actual_size = result.meta.size;
     if actual_size != expected_size {
         return Err(ArtifactStorageError::UnexpectedSize {
             digest,

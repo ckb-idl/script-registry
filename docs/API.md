@@ -173,6 +173,7 @@ identity to select a profile.
 | `POST /namespaces/{namespace}/artifacts` | Owner or publisher | Stores one validated, content-addressed raw artifact. |
 | `POST /namespaces/{namespace}/packages/{package}/releases` | Owner or publisher | Atomically publishes an immutable release with one executable, optional IDL/other attachments, and optional deployment declarations. |
 | `POST /namespaces/{namespace}/packages/{package}/releases/{version}/deployments` | Authenticated publisher | Registers a publisher or community deployment claim for an existing release; exact replays return `200`. |
+| `POST /namespaces/{namespace}/packages/{package}/releases/{version}/interface-attestation` | Owner or publisher | Records an explicit publisher attestation for the release's attached IDL when the executable has no cryptographic Binding Trailer; exact replays return `200`. |
 | `POST /verification/jobs/{job_id}/requeue` | Namespace owner | Audited recovery of a dead-letter verification job; returns `204` and resets its failure budget. |
 | `GET /artifacts/{sha256}` | Public | Resolves immutable artifact metadata. |
 | `GET /artifacts/{sha256}/content` | Public | Downloads exact verified artifact bytes. |
@@ -196,7 +197,20 @@ evidence is reported as `stale` (or `unknown` when no usable check time exists).
 A deployment with no evidence remains `pending`, and a stale historical
 success is never presented as a current verified status. `idl_binding` is
 `not_applicable` when the release has no IDL and remains pending until the M2
-IDL-binding verifier records evidence.
+IDL-binding verifier records evidence. A release-level
+`legacy_interface_attestation` value of `publisher_attested` is separate from
+`idl_binding: verified`: it records an authenticated publisher statement and
+does not prove that deployed executable bytes commit to the IDL.
+
+The interface-attestation request body is:
+
+```json
+{ "idl_sha256": "0x<sha256-of-the-release-idl>" }
+```
+
+The Registry verifies that the digest is the release's immutable IDL attachment
+before recording the publisher-issued claim. It does not upgrade that claim to
+cryptographic binding.
 
 Artifact content responses use the stored media type, an ETag equal to the
 digest, and `Content-Disposition: attachment`. The server verifies database

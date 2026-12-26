@@ -19,8 +19,8 @@ use crate::{
     handlers::auth::{complete_github_login, current_publisher, logout, start_github_login},
     handlers::health::{health, ready},
     handlers::publication::{
-        create_namespace, create_package, grant_publisher, publish_release, register_deployment,
-        revoke_publisher, upload_artifact,
+        attest_legacy_interface, create_namespace, create_package, grant_publisher,
+        publish_release, register_deployment, revoke_publisher, upload_artifact,
     },
     handlers::read::{
         get_namespace, get_package, get_release, get_release_by_version, list_namespaces,
@@ -86,6 +86,10 @@ pub fn build_app(state: AppState) -> HttpResult<Router> {
         .route(
             "/namespaces/{namespace}/packages/{package}/releases/{version}/deployments",
             post(register_deployment),
+        )
+        .route(
+            "/namespaces/{namespace}/packages/{package}/releases/{version}/interface-attestation",
+            post(attest_legacy_interface),
         )
         .route(
             "/namespaces/{namespace}/packages/{package}/releases/{version}",

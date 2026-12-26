@@ -99,6 +99,7 @@ pub struct Page<T> {
 pub enum VerificationState {
     Pending,
     Verified,
+    PublisherAttested,
     Failed,
     Unavailable,
     NotApplicable,
