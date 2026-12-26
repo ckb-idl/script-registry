@@ -73,10 +73,11 @@ pub fn detect(
     let Some(old) = &previous.observed_block else {
         return Ok(ReorgDetection::NotPreviouslyIncluded);
     };
-    if let Some(new) = &current.observed_block {
-        if new.hash == old.hash && new.number != old.number {
-            return Err(ReorgError::InconsistentView);
-        }
+    if let Some(new) = &current.observed_block
+        && new.hash == old.hash
+        && new.number != old.number
+    {
+        return Err(ReorgError::InconsistentView);
     }
     let inconclusive = |reason| Ok(ReorgDetection::Inconclusive { reason });
     let canonical = match canonical {
@@ -112,10 +113,10 @@ pub fn detect(
             replacement_block: canonical.clone(),
         });
     }
-    if let Some(new) = &current.observed_block {
-        if (new.number == canonical.number) != (new.hash == canonical.hash) {
-            return Err(ReorgError::InconsistentView);
-        }
+    if let Some(new) = &current.observed_block
+        && (new.number == canonical.number) != (new.hash == canonical.hash)
+    {
+        return Err(ReorgError::InconsistentView);
     }
     if canonical.hash != old.hash {
         return Ok(ReorgDetection::Reorged {

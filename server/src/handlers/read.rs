@@ -41,6 +41,7 @@ pub struct PublicRelease {
     pub summary: Option<String>,
     pub idl_sha256: Option<String>,
     pub binding_manifest_sha256: Option<String>,
+    pub legacy_interface_attestation: VerificationState,
     pub deployment_registration: DeploymentRegistrationState,
 }
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -70,6 +71,7 @@ pub struct PublicReleaseDetail {
     pub metadata: serde_json::Value,
     pub idl_sha256: Option<String>,
     pub binding_manifest_sha256: Option<String>,
+    pub legacy_interface_attestation: VerificationState,
     pub deployment_registration: DeploymentRegistrationState,
     pub artifacts: Vec<PublicArtifactAttachment>,
     pub deployments: Vec<PublicDeployment>,
@@ -204,6 +206,7 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
         .iter()
         .find(|a| a.role == "binding_manifest")
         .map(|a| hex_digest(&a.artifact_sha256));
+    let legacy_interface_attestation = legacy_interface_attestation(state, id).await?;
     let deployments=sqlx::query_as::<_,DeploymentRow>("SELECT deployment_references.id, networks.slug AS network, transaction_hash, output_index, declared_hash_type::text AS hash_type, declared_code_hash AS code_hash FROM deployment_references INNER JOIN networks ON networks.id=deployment_references.network_id WHERE release_id=$1 ORDER BY deployment_references.created_at,id").bind(id).fetch_all(&state.db).await.map_err(AppError::from)?;
     let deployment_registration = if deployments.is_empty() {
         DeploymentRegistrationState::None
@@ -232,6 +235,7 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
         metadata: row.metadata,
         idl_sha256: idl,
         binding_manifest_sha256: manifest,
+        legacy_interface_attestation,
         deployment_registration,
         artifacts: artifacts
             .into_iter()
@@ -242,6 +246,29 @@ async fn release_detail(state: &AppState, id: Uuid) -> HttpResult<PublicReleaseD
             })
             .collect(),
         deployments: public_deployments,
+    })
+}
+
+async fn legacy_interface_attestation(
+    state: &AppState,
+    release_id: Uuid,
+) -> HttpResult<VerificationState> {
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status::text FROM verification_claims \
+         WHERE release_id = $1 \
+           AND claim_type = 'legacy_interface_attestation'::verification_claim_type \
+           AND issuer = 'publisher'::verification_claim_issuer \
+         ORDER BY recorded_at DESC, id DESC LIMIT 1",
+    )
+    .bind(release_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(AppError::from)?;
+    Ok(match status.as_deref() {
+        Some("verified") => VerificationState::PublisherAttested,
+        Some("failed") => VerificationState::Failed,
+        Some("unavailable") => VerificationState::Unavailable,
+        _ => VerificationState::NotApplicable,
     })
 }
 fn namespace_page(mut rows: Vec<NamespaceRow>, limit: u16) -> NamespacePage {
@@ -306,6 +333,7 @@ async fn release_page(
             summary: r.summary,
             idl_sha256: d.idl_sha256,
             binding_manifest_sha256: d.binding_manifest_sha256,
+            legacy_interface_attestation: d.legacy_interface_attestation,
             deployment_registration: d.deployment_registration,
         });
     }
@@ -541,6 +569,10 @@ mod tests {
             claim_state("unexpected"),
             VerificationState::Unavailable
         ));
+        assert_eq!(
+            serde_json::to_value(VerificationState::PublisherAttested).unwrap(),
+            serde_json::json!("publisher_attested")
+        );
     }
 
     #[test]

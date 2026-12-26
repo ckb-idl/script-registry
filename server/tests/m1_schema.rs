@@ -1719,7 +1719,7 @@ async fn m1_schema_enforces_publication_boundaries() {
     assert_eq!(artifact_metadata, ("other".to_string(), "none".to_string()));
     assert!(
         sqlx::query("UPDATE artifacts SET byte_length = 3 WHERE sha256 = $1")
-            .bind(&artifact_hash.clone())
+            .bind(artifact_hash.clone())
             .execute(&pool)
             .await
             .is_err(),

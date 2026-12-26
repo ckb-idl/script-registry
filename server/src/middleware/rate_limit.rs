@@ -93,27 +93,6 @@ fn classify(method: &Method, path: &str) -> RateCategory {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use axum::http::Method;
-
-    use super::{RateCategory, classify};
-
-    #[test]
-    fn publication_routes_have_cost_appropriate_categories() {
-        assert_eq!(
-            classify(&Method::POST, "/namespaces/example/artifacts"),
-            RateCategory::ArtifactUpload
-        );
-        assert_eq!(
-            classify(&Method::POST, "/namespaces/example/packages"),
-            RateCategory::Publication
-        );
-        assert_eq!(classify(&Method::GET, "/auth/me"), RateCategory::OAuth);
-        assert_eq!(classify(&Method::GET, "/openapi.json"), RateCategory::Other);
-    }
-}
-
 fn principal_key(
     request: &Request<axum::body::Body>,
     trust_proxy_headers: bool,
@@ -161,4 +140,25 @@ fn verified_forwarded_client(
         .into_iter()
         .rev()
         .find(|address| !trusted_proxy_ips.contains(address))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+
+    use super::{RateCategory, classify};
+
+    #[test]
+    fn publication_routes_have_cost_appropriate_categories() {
+        assert_eq!(
+            classify(&Method::POST, "/namespaces/example/artifacts"),
+            RateCategory::ArtifactUpload
+        );
+        assert_eq!(
+            classify(&Method::POST, "/namespaces/example/packages"),
+            RateCategory::Publication
+        );
+        assert_eq!(classify(&Method::GET, "/auth/me"), RateCategory::OAuth);
+        assert_eq!(classify(&Method::GET, "/openapi.json"), RateCategory::Other);
+    }
 }

@@ -103,17 +103,12 @@ struct RpcRequest<'a> {
     params: Value,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 enum RpcResultValue {
+    #[default]
     Missing,
     Null,
     Value(Value),
-}
-
-impl Default for RpcResultValue {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl<'de> Deserialize<'de> for RpcResultValue {

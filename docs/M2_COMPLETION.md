@@ -23,6 +23,12 @@ that CKB testnet verification has been demonstrated.
   unavailable, failed, spent, and reorged states.
 - Public reads expose registration separately from per-deployment verification,
   observation timestamps, and freshness.
+- The worker verifies Binding Trailer 1 commitments against the exact published
+  executable and IDL bytes after the observed cell bytes match, then records an
+  immutable `idl_binding` claim with trailer and observation evidence.
+- Authenticated namespace publishers can record explicit
+  `legacy_interface_attestation` claims. Public release reads expose these as
+  `publisher_attested`, distinct from cryptographic `idl_binding` verification.
 - `ckb-idl-cli` now provides `publish`, `register-deployment`, `status`, and
   `ping`, while preserving exact-byte local bind/verify behavior. Publication
   never implicitly binds or deploys.
@@ -39,8 +45,9 @@ cargo test --manifest-path server/Cargo.toml --test m1_schema --no-run --locked
 
 The library suite covers RPC genesis/deadline/response handling, selector and
 type-hash helpers, confirmation and evidence validation, retry policy, reorg
-transitions, job claim-status mapping, public verification projection, and
-freshness handling. The `m1_schema` target covers publication before
+transitions, IDL-binding claim construction, legacy-attestation projection,
+job claim-status mapping, public verification projection, and freshness
+handling. The `m1_schema` target covers publication before
 deployment, later registration, no-IDL releases, community registration,
 duplicate/conflicting declarations, lease recovery/fencing/dead-letter state,
 audited dead-letter requeue, public verification projection, and pagination/error
@@ -89,7 +96,6 @@ The following are deliberately not marked complete:
 
 - production worker deployment/observability and broader interruption/restart
   evidence;
-- on-chain IDL-binding and legacy-attestation claims;
 - a live CKB testnet reference-script demonstration and deployed-service
   evidence.
 
