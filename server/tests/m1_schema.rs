@@ -1380,7 +1380,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         let bound_tx_hash = format!("0x{}", "66".repeat(32));
         let bound_code_hash = format!("0x{}", hex::encode(ckb_data_hash(&bound_bytes)));
         let bound_release = json!({
-            "version": "1.0.2",
+            "version": "1.0.5",
             "metadata": {},
             "deployments": [{
                 "network": "ckb_testnet",
@@ -1411,7 +1411,7 @@ async fn m1_schema_enforces_publication_boundaries() {
         let bound_deployment_id: Uuid = sqlx::query_scalar(
             "SELECT deployment_references.id FROM deployment_references \
              INNER JOIN releases ON releases.id = deployment_references.release_id \
-             WHERE releases.normalized_version = '1.0.2'",
+             WHERE releases.normalized_version = '1.0.5'",
         )
         .fetch_one(&pool)
         .await
@@ -1483,7 +1483,7 @@ async fn m1_schema_enforces_publication_boundaries() {
             .expect("build app")
             .oneshot(
                 Request::builder()
-                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.2")
+                    .uri("/namespaces/publish_test/packages/simple_lock/releases/1.0.5")
                     .body(Body::empty())
                     .expect("build bound release read"),
             )
@@ -1605,7 +1605,29 @@ async fn m1_schema_enforces_publication_boundaries() {
         )
         .expect("decode fourth page");
         assert_ne!(third["items"][0]["id"], fourth["items"][0]["id"]);
-        assert!(fourth["page"]["next_cursor"].is_null());
+        let fourth_cursor = fourth["page"]["next_cursor"]
+            .as_str()
+            .expect("fourth page cursor for the added bound release");
+        let fifth = build_app(auth_state.clone())
+            .expect("build app")
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/namespaces/publish_test/packages/simple_lock/releases?limit=1&cursor={fourth_cursor}"
+                    ))
+                    .body(Body::empty())
+                    .expect("build fifth page"),
+            )
+            .await
+            .expect("serve fifth page");
+        let fifth: serde_json::Value = serde_json::from_slice(
+            &to_bytes(fifth.into_body(), usize::MAX)
+                .await
+                .expect("read fifth page"),
+        )
+        .expect("decode fifth page");
+        assert_ne!(fourth["items"][0]["id"], fifth["items"][0]["id"]);
+        assert!(fifth["page"]["next_cursor"].is_null());
         let bad_limit = build_app(auth_state.clone())
             .expect("build app")
             .oneshot(

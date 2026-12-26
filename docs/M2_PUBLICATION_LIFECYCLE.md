@@ -229,7 +229,7 @@ evidence remain.
   present. Explain RPC trust and all unavailable/stale cases.
 - [ ] Link implementation PRs and passing integration evidence. Complete the
   reference-script testnet demonstration and M2 report under #16; live testnet
-  evidence and the remaining retry/IDL-binding work remain outstanding.
+  evidence and deployment supervision/observability remain outstanding.
 
 Local bundle validation, on-chain IDL binding, and legacy attestation now
 integrate with #14. Usage statistics and candidate discovery are separate work,

@@ -50,6 +50,12 @@ struct PreviousClaimRow {
     evidence: Value,
 }
 
+#[derive(Debug, Clone, FromRow)]
+struct PreviousBindingClaimRow {
+    id: Uuid,
+    evidence: Value,
+}
+
 #[derive(Debug, Clone)]
 struct PreviousVerification {
     evidence: DeploymentEvidence,
@@ -164,21 +170,48 @@ async fn load_previous_verification(
     let Some((_, evidence)) = parsed.iter().find(|(row, evidence)| {
         row.claim_type == "deployment_inclusion"
             && evidence.observed_block.is_some()
-            && matches!(
+            && (matches!(
                 evidence.state,
                 crate::verification::ObservationState::Included
                     | crate::verification::ObservationState::Confirmed
                     | crate::verification::ObservationState::Spent
-            )
+            ) || (matches!(
+                evidence.state,
+                crate::verification::ObservationState::Reorged
+            ) && evidence
+                .failure
+                .as_ref()
+                .is_none_or(|failure| failure.code != "noncanonical_inclusion")))
     }) else {
         return Ok(None);
     };
     let anchor_checked_at = evidence.checked_at_unix_secs;
-    let claims = parsed
+    let mut claims = parsed
         .iter()
         .filter(|(_, evidence)| evidence.checked_at_unix_secs == anchor_checked_at)
         .map(|(row, _)| (row.claim_type.clone(), row.id))
-        .collect();
+        .collect::<Vec<_>>();
+    let binding_claims = sqlx::query_as::<_, PreviousBindingClaimRow>(
+        "SELECT id, evidence
+         FROM verification_claims
+         WHERE deployment_reference_id = $1
+           AND issuer = 'registry'::verification_claim_issuer
+           AND claim_type = 'idl_binding'::verification_claim_type
+         ORDER BY recorded_at DESC, id DESC",
+    )
+    .bind(deployment_reference_id)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::from)?;
+    if let Some(binding_claim) = binding_claims.into_iter().find(|binding_claim| {
+        binding_claim
+            .evidence
+            .get("checked_at_unix_secs")
+            .and_then(Value::as_u64)
+            == Some(anchor_checked_at)
+    }) {
+        claims.push(("idl_binding".to_string(), binding_claim.id));
+    }
     Ok(Some(PreviousVerification {
         evidence: evidence.clone(),
         claims,
@@ -220,6 +253,7 @@ fn build_idl_binding_claim(
                 evidence,
                 "executable_mismatch",
                 "deployed cell bytes do not match the executable used for binding verification",
+                Some(false),
             ),
         });
     }
@@ -235,6 +269,7 @@ fn build_idl_binding_claim(
                 evidence,
                 "noncanonical_inclusion",
                 "binding evidence is inconclusive because the deployment inclusion is non-canonical",
+                None,
             ),
         });
     }
@@ -263,6 +298,7 @@ fn build_idl_binding_claim(
                 evidence,
                 error.category(),
                 &error.to_string(),
+                Some(true),
             ),
         }),
     }
@@ -295,21 +331,25 @@ fn binding_failure_evidence(
     deployment: &DeploymentEvidence,
     code: &str,
     message: &str,
+    deployed_executable_match: Option<bool>,
 ) -> Value {
     let idl_sha256: [u8; 32] = Sha256::digest(idl_bytes).into();
-    serde_json::json!({
+    let mut evidence = serde_json::json!({
         "schema_version": 1,
         "method": "binding_trailer_1",
         "idl_sha256": format!("0x{}", hex::encode(idl_sha256)),
         "executable_artifact_sha256": deployment.executable_artifact_sha256,
-        "deployed_executable_match": !matches!(code, "executable_mismatch"),
         "observed_code_hash": deployment.observed_code_hash,
         "observed_block": deployment.observed_block,
         "checked_at_unix_secs": deployment.checked_at_unix_secs,
         "rpc_endpoint_identifier": deployment.rpc_endpoint_identifier,
         "worker_version": deployment.worker_version,
         "failure": { "code": code, "message": message },
-    })
+    });
+    if let Some(match_state) = deployed_executable_match {
+        evidence["deployed_executable_match"] = serde_json::json!(match_state);
+    }
+    evidence
 }
 
 #[derive(Clone)]
@@ -532,11 +572,14 @@ impl VerificationWorker {
             executable_artifact_sha256: work.executable_artifact_sha256,
         };
 
-        let rpc = self
-            .rpc
-            .select_endpoint()
-            .await
-            .map_err(|error| AppError::ServiceUnavailable(error.to_string()))?;
+        let rpc = match self.rpc.select_endpoint().await {
+            Ok(rpc) => rpc,
+            Err(error) => {
+                let outcome = self.outcome_for_rpc_error(&lease, &error);
+                complete(&self.pool, &lease, outcome).await?;
+                return Ok(());
+            }
+        };
         match observe_deployment_on(
             &rpc,
             &target,
